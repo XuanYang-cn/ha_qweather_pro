@@ -330,3 +330,90 @@ async def test_reconfigure_keeps_the_existing_weather_connection_path(
         CONF_LOCATION_ID: "120.50,30.50",
         CONF_USE_TOKEN: True,
     }
+
+
+async def test_reconfigure_weather_connection_updates_title_unique_id_and_preserves_warning(
+    hass,
+    monkeypatch,
+) -> None:
+    district = {
+        "id": "synthetic-district",
+        "name": "Synthetic District",
+        "adm1": "Synthetic Province",
+        "adm2": "Synthetic City",
+        "country": "Synthetic Country",
+        "lon": "120.104",
+        "lat": "30.104",
+    }
+
+    class FakeConnectionClient:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def city_lookup(self, query: str, lang: str) -> dict:
+            self.queries.append(query)
+            return {"code": "200", "location": [district]}
+
+    entry = SimpleNamespace(
+        entry_id="synthetic-entry",
+        title="Synthetic Old Area",
+        unique_id="qw_120.00_30.00",
+        data={
+            CONF_HOST: "old-host.example.invalid",
+            CONF_LOCATION_ID: "120.00,30.00",
+            CONF_USE_TOKEN: True,
+            CONF_WARNING_LOCATION_ID: "synthetic-district",
+            CONF_WARNING_LOCATION_COORDINATES: "120.10,30.10",
+        },
+    )
+    flow = _reconfigure_flow(hass, entry)
+    lookup = FakeConnectionClient()
+    captured: dict[str, object] = {}
+
+    async def set_unique_id(uid: str) -> None:
+        captured["unique_id_arg"] = uid
+
+    def abort_if_configured() -> None:
+        captured["checked_unique_id"] = True
+
+    def update_reload_and_abort(updated_entry, *, title=None, unique_id=None, data=None):
+        captured["entry"] = updated_entry
+        captured["title"] = title
+        captured["unique_id"] = unique_id
+        captured["data"] = data
+        return {"type": "abort", "reason": "reconfigure_successful"}
+
+    monkeypatch.setattr(config_flow, "create_qweather_client", lambda *_args: lookup)
+    monkeypatch.setattr(flow, "async_set_unique_id", set_unique_id)
+    monkeypatch.setattr(flow, "_abort_if_unique_id_configured", abort_if_configured)
+    monkeypatch.setattr(flow, "async_update_reload_and_abort", update_reload_and_abort)
+
+    conn_form = await flow.async_step_reconfigure(
+        {"reconfigure_target": "weather_connection"}
+    )
+    assert conn_form["step_id"] == "reconfigure_connection"
+
+    jwt_form = await flow.async_step_reconfigure_connection(
+        {
+            CONF_HOST: "new-host.example.invalid",
+            CONF_LOCATION_ID: "Synthetic District",
+        }
+    )
+    assert jwt_form["step_id"] == "jwt_setup"
+
+    result = await flow.async_step_jwt_setup(
+        {
+            "project_id": "synthetic-project",
+            "key_id": "synthetic-key-id",
+        }
+    )
+
+    assert result == {"type": "abort", "reason": "reconfigure_successful"}
+    assert lookup.queries == ["Synthetic District", "120.10,30.10"]
+    assert captured["entry"] is entry
+    assert captured["title"] == "Synthetic District"
+    assert captured["unique_id"] == "qw_120.10_30.10"
+    assert captured["checked_unique_id"] is True
+    assert captured["data"][CONF_LOCATION_ID] == "120.10,30.10"
+    assert captured["data"][CONF_WARNING_LOCATION_ID] == "synthetic-district"
+    assert captured["data"][CONF_WARNING_LOCATION_COORDINATES] == "120.10,30.10"

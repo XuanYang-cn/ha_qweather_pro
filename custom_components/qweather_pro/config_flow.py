@@ -560,8 +560,14 @@ class QWeatherConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         await self.async_set_unique_id(unique_id)
 
         if self.source == config_entries.SOURCE_RECONFIGURE:
+            reconfigure_entry = self._get_reconfigure_entry()
+            if reconfigure_entry.unique_id != unique_id:
+                self._abort_if_unique_id_configured()
             return self.async_update_reload_and_abort(
-                self._get_reconfigure_entry(), data=self._temp_data
+                reconfigure_entry,
+                title=city_title,
+                unique_id=unique_id,
+                data=self._temp_data,
             )
 
         self._abort_if_unique_id_configured()
