@@ -1,4 +1,4 @@
-"""Conservative same-day rain guidance derived from hourly forecasts."""
+"""Conservative same-day rain guidance from observations and hourly forecasts."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -27,13 +27,19 @@ def _as_datetime(value: object) -> datetime | None:
     return result if result.tzinfo else None
 
 
-def _is_positive_number(value: object) -> bool:
-    """Return whether a provider number is finite and above zero."""
+def _is_finite_number(value: object) -> bool:
+    """Return whether a provider value is a finite number."""
     return (
         isinstance(value, (int, float))
         and not isinstance(value, bool)
         and isfinite(value)
-        and value > 0
+    )
+
+
+def _has_rain_code(weather: Mapping[str, object]) -> bool:
+    condition = weather.get("condition")
+    return str(weather.get("icon")) in RAIN_ICON_CODES or (
+        isinstance(condition, str) and condition in RAIN_CONDITIONS
     )
 
 
@@ -41,12 +47,11 @@ def _has_rain_evidence(hour: Mapping[str, object]) -> bool:
     """Return true only for an explicit probability, amount, or rain code."""
     probability = hour.get("precipitation_probability")
     precipitation = hour.get("native_precipitation")
-    condition = hour.get("condition")
     return (
-        _is_positive_number(probability) and probability >= 30
-    ) or (
-        _is_positive_number(precipitation)
-    ) or str(hour.get("icon")) in RAIN_ICON_CODES or condition in RAIN_CONDITIONS
+        (_is_finite_number(probability) and probability >= 30)
+        or (_is_finite_number(precipitation) and precipitation > 0)
+        or _has_rain_code(hour)
+    )
 
 
 def _first_remaining_hour(now: datetime) -> datetime:
@@ -74,10 +79,18 @@ def daily_rain_guidance(
     hourly_status: Mapping[str, object],
     now: datetime,
     local_time_zone: tzinfo | None = None,
+    *,
+    current_weather: Mapping[str, object] | None = None,
+    current_status: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Return the only three allowed same-configured-local-day rain states."""
     local_now = now.astimezone(local_time_zone or now.tzinfo)
     end = local_now.replace(hour=23, minute=59, second=59, microsecond=999999)
+    precip = current_weather.get("precip") if current_weather is not None else None
+    if current_weather is not None and (
+        (_is_finite_number(precip) and precip > 0) or _has_rain_code(current_weather)
+    ):
+        return {"state": "rain_expected", "window_end": end.isoformat()}
     if not isinstance(hourly, list):
         return {"state": "unconfirmed", "window_end": end.isoformat()}
     first_hour = _first_remaining_hour(local_now)
@@ -100,6 +113,16 @@ def daily_rain_guidance(
             candidates[local_time] = item
     if any(_has_rain_evidence(item) for item in candidates.values()):
         return {"state": "rain_expected", "window_end": end.isoformat()}
+    # QWeather's next-hour forecast leaves the current hour to the observation.
+    if (
+        first_hour not in candidates
+        and current_weather is not None
+        and current_status is not None
+        and current_status.get("state") == "fresh"
+        and _is_finite_number(precip)
+        and precip == 0
+    ):
+        candidates[first_hour] = current_weather
     if (
         hourly_status.get("state") == "fresh"
         and expected

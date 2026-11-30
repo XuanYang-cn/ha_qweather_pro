@@ -327,6 +327,63 @@ async def test_full_config_entry_uses_programmable_offline_clients(
     assert f"{DOMAIN}_assets" not in hass.data
 
 
+@pytest.mark.parametrize(
+    ("time", "observation", "missing_hour", "expected"),
+    [
+        ("19:04", {"icon": "100", "precip": "0.0"}, None, "no_rain_expected"),
+        ("19:04", {"icon": "100", "precip": "0.2"}, None, "rain_expected"),
+        ("19:04", {"icon": "305"}, None, "rain_expected"),
+        (
+            "19:04", {"icon": "100", "precip": "0", "obsTime": "2026-07-14T18:00Z"},
+            None, "unconfirmed",
+        ),
+        ("19:04", None, None, "unconfirmed"),
+        ("19:04", {"icon": "999", "precip": "0"}, None, "unconfirmed"),
+        ("19:04", {"icon": "100"}, None, "unconfirmed"),
+        ("19:04", {"icon": "100", "precip": False}, None, "unconfirmed"),
+        ("23:15", {"icon": "100", "precip": "0"}, None, "no_rain_expected"),
+        ("23:15", {"icon": "100"}, None, "unconfirmed"),
+        ("19:04", {"icon": "100", "precip": "0"}, 2, "unconfirmed"),
+    ],
+)
+async def test_daily_rain_guidance_with_next_hour_forecast(
+    hass, monkeypatch, time, observation, missing_hour, expected,
+) -> None:
+    refresh_time = datetime.fromisoformat(f"2026-07-14T{time}+00:00")
+    hour_start = refresh_time.replace(minute=0)
+    qweather = FakeQWeatherClient()
+    qweather.responses["now"] = (
+        {"code": "200", "now": {"obsTime": refresh_time.isoformat(), **observation}}
+        if observation is not None
+        else {"code": "503"}
+    )
+    qweather.responses["hourly"] = {
+        "code": "200",
+        "updateTime": refresh_time.isoformat(),
+        "hourly": [
+            {"fxTime": (hour_start + timedelta(hours=offset)).isoformat(), "icon": "100"}
+            for offset in range(1, 26)
+            if offset != missing_hour
+        ][:24],
+    }
+    entities = _capture_platform_entities(hass)
+    _patch_provider_clients(
+        monkeypatch, ProviderClients(qweather, FakeNationwideWarningClient({})),
+    )
+    monkeypatch.setattr(
+        integration.QWeatherUpdateCoordinator, "_now", lambda _: refresh_time,
+    )
+    entry = _config_entry()
+
+    assert await integration.async_setup_entry(hass, entry)
+    sensor = next(
+        entity for entity in entities
+        if entity.unique_id == f"{entry.entry_id}_daily_rain_guidance"
+    )
+    assert sensor.extra_state_attributes["hourly_status"]["state"] == "fresh"
+    assert sensor.native_value == expected
+
+
 async def test_warning_info_exposes_one_atomic_household_contract(
     hass,
     monkeypatch,

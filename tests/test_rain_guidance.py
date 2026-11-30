@@ -176,3 +176,79 @@ def test_uninterpretable_hourly_data_never_confirms_no_rain(
         daily_rain_guidance(hourly, {"state": "fresh"}, now)["state"]
         == "unconfirmed"
     )
+
+
+@pytest.mark.parametrize(
+    ("hourly", "hourly_state", "now", "expected"),
+    [
+        (hours_until_day_end(first_hour=20), "fresh", "19:04", "no_rain_expected"),
+        (hours_until_day_end(first_hour=20), "stale", "19:04", "unconfirmed"),
+        (hours_until_day_end(first_hour=21), "fresh", "19:04", "unconfirmed"),
+        (
+            [*hours_until_day_end(first_hour=20), {"datetime": "bad"}],
+            "fresh", "19:04", "unconfirmed",
+        ),
+        (
+            [*hours_until_day_end(first_hour=20), hour("2026-07-14T20:00+08:00")],
+            "fresh", "19:04", "unconfirmed",
+        ),
+        ([hour("2026-07-14T23:00+08:00", icon="999")], "fresh", "22:04", "unconfirmed"),
+        ([hour("2026-07-15T00:00+08:00", pop=100)], "fresh", "23:15", "no_rain_expected"),
+        ([], "stale", "23:15", "unconfirmed"),
+    ],
+)
+def test_observation_covers_only_the_missing_current_hour(
+    hourly, hourly_state, now, expected,
+) -> None:
+    result = daily_rain_guidance(
+        hourly,
+        {"state": hourly_state},
+        datetime.fromisoformat(f"2026-07-14T{now}+08:00"),
+        current_weather={"icon": "100", "precip": 0},
+        current_status={"state": "fresh"},
+    )
+    assert result == {
+        "state": expected, "window_end": "2026-07-14T23:59:59.999999+08:00",
+    }
+
+
+@pytest.mark.parametrize(
+    ("current_weather", "current_status"),
+    [
+        (None, {"state": "fresh"}),
+        ({"icon": "100", "precip": 0}, None),
+        ({"icon": "100", "precip": 0}, {"state": "stale"}),
+        ({"icon": "999", "precip": 0}, {"state": "fresh"}),
+        ({"precip": 0}, {"state": "fresh"}),
+        ({"icon": "100"}, {"state": "fresh"}),
+        *[
+            ({"icon": "100", "precip": invalid}, {"state": "fresh"})
+            for invalid in (None, False, "0", -0.1, float("inf"), float("nan"))
+        ],
+    ],
+)
+def test_partial_hour_requires_a_fresh_known_code_and_explicit_zero(
+    current_weather, current_status,
+) -> None:
+    result = daily_rain_guidance(
+        hours_until_day_end(first_hour=20),
+        {"state": "fresh"},
+        datetime.fromisoformat("2026-07-14T19:04+08:00"),
+        current_weather=current_weather,
+        current_status=current_status,
+    )
+    assert result["state"] == "unconfirmed"
+
+
+@pytest.mark.parametrize(
+    "current_weather", [{"precip": 0.1}, {"icon": "305"}, {"condition": "snowy-rainy"}],
+)
+def test_observed_rain_is_evidence_even_without_a_fresh_forecast(current_weather) -> None:
+    result = daily_rain_guidance(
+        None,
+        {"state": "unavailable"},
+        datetime.fromisoformat("2026-07-14T19:04+08:00"),
+        current_weather=current_weather,
+        current_status={"state": "stale"},
+    )
+    assert result["state"] == "rain_expected"

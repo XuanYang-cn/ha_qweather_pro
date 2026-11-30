@@ -648,27 +648,29 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     parsed_air[code] = conc.get("value")
                     parsed_air[f"{code}_unit"] = conc.get("unit")
 
+        precip = now_raw.get("precip")
+        current_weather = {
+            "temp": self._to_f(now_raw.get("temp")),
+            "text_cn": now_raw.get("text"),
+            "condition": CONDITION_MAP.get(now_raw.get("icon")),
+            "humidity": self._to_f(now_raw.get("humidity")),
+            "pressure": self._to_f(now_raw.get("pressure")),
+            "windSpeed": self._to_f(now_raw.get("windSpeed")),
+            "wind360": self._to_f(now_raw.get("wind360")),
+            "windDir": now_raw.get("windDir"),
+            "windScale": now_raw.get("windScale"),
+            "feelsLike": self._to_f(now_raw.get("feelsLike")),
+            "icon": now_raw.get("icon"),
+            "obsTime": now_raw.get("obsTime"),
+            "vis": self._to_f(now_raw.get("vis")),
+            "precip": None if isinstance(precip, bool) else self._to_f(precip),
+            "cloud": self._to_f(now_raw.get("cloud")),
+            "dew": self._to_f(now_raw.get("dew")),
+        }
         parsed_hourly = self._parse_hourly(hourly_list)
         dataset_status = self._dataset_statuses(refresh_time)
         return {
-            "now": {
-                "temp": self._to_f(now_raw.get("temp")),
-                "text_cn": now_raw.get("text"),
-                "condition": CONDITION_MAP.get(now_raw.get("icon")) if now_raw.get("icon") else None,
-                "humidity": self._to_f(now_raw.get("humidity")),
-                "pressure": self._to_f(now_raw.get("pressure")),
-                "windSpeed": self._to_f(now_raw.get("windSpeed")),
-                "wind360": self._to_f(now_raw.get("wind360")),
-                "windDir": now_raw.get("windDir"),
-                "windScale": now_raw.get("windScale"),
-                "feelsLike": self._to_f(now_raw.get("feelsLike")),
-                "icon": now_raw.get("icon"),
-                "obsTime": now_raw.get("obsTime"),
-                "vis": self._to_f(now_raw.get("vis")),
-                "precip": self._to_f(now_raw.get("precip")),
-                "cloud": self._to_f(now_raw.get("cloud")),
-                "dew": self._to_f(now_raw.get("dew")),
-            },
+            "now": current_weather,
             "daily": self._parse_daily(daily_list),
             "hourly": parsed_hourly,
             "rain_guidance": daily_rain_guidance(
@@ -676,6 +678,8 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 dataset_status["hourly"],
                 refresh_time,
                 self._local_time_zone,
+                current_weather=current_weather,
+                current_status=dataset_status["now"],
             ),
             "aqi": parsed_air,
             "warning": parsed_warnings,
