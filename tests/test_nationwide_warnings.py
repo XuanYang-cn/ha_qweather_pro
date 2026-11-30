@@ -43,10 +43,9 @@ class FakeHTTPResponse:
     async def __aexit__(self, _exc_type, _exc, _traceback) -> None:
         return None
 
-    async def json(self, *, content_type: object) -> object:
-        """Return one synthetic provider JSON payload."""
-        assert content_type is None
-        return self._payload
+    async def text(self) -> str:
+        """Return a raw assignment or a plain JSON body."""
+        return self._payload if isinstance(self._payload, str) else json.dumps(self._payload)
 
 
 class FakeHTTPSession:
@@ -127,8 +126,7 @@ async def test_concrete_client_decodes_legacy_feed_without_network(
 
     assert session.requests == [
         {
-            "url": "https://product.weather.com.cn/alarm/newalarmlist.shtml",
-            "params": {"count": -1},
+            "url": "https://product.weather.com.cn/alarm/grepalarm_cn.php",
             "headers": {"Referer": "https://www.weather.com.cn/"},
             "raise_for_status": True,
         }
@@ -148,6 +146,83 @@ async def test_concrete_client_decodes_legacy_feed_without_network(
     ]
     assert coordinator.data["dataset_status"]["provider_time"] is None
     assert coordinator.data["dataset_status"]["last_update_result"] == "success"
+
+
+def _active_feed_row(
+    level_code: str = "01",
+    title: str = "合成地区气象台发布暴雨蓝色预警信号",
+    *,
+    filename: str | None = None,
+    latitude: str = "30.00",
+) -> list[str]:
+    return [
+        "合成地区", filename or f"101000000-20260714081509-03{level_code}.html",
+        "120.00", latitude, "synthetic-alarm", "synthetic-original", title,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "title", "level", "hazard"),
+    [
+        ("01", "合成地区气象台发布大风蓝色预警信号", "blue", "大风"),
+        ("02", "合成地区气象台继续发布暴雨黄色预警[III级/较重]", "yellow", "暴雨"),
+        ("03", "合成地区气象台变更发布道路结冰橙色预警", "orange", "道路结冰"),
+        ("04", "合成地区气象台发布寒潮预警", "red", "寒潮"),
+        ("04", "合成地区气象台发布寒潮黄色预警", "red", "寒潮"),
+        ("00", "合成地区气象台发布大雾黄色预警信号", "yellow", "大雾"),
+    ],
+)
+async def test_active_warning_assignment_decodes_filename_and_title(
+    code, title, level, hazard,
+) -> None:
+    envelope = {"count": "1", "data": [_active_feed_row(code, title)]}
+    body = f"  var alarminfo = {json.dumps(envelope, ensure_ascii=False)};\n"
+    client = ChinaWeatherWarningClient(FakeHTTPSession(body))
+
+    snapshot = await client.async_fetch_active_warnings()
+
+    assert snapshot["updateTime"] is None
+    assert snapshot["warnings"] == [
+        {
+            "alarmId": "synthetic-alarm",
+            "provinceName": "合成地区",
+            "title": title,
+            "issueTime": "2026-07-14T08:15:09+08:00",
+            "signallevel": level,
+            "signaltype": hazard,
+        }
+    ]
+
+
+async def test_plain_json_accepts_named_and_active_feed_rows() -> None:
+    named = _warning("named", "red", region="合成地区")
+    client = ChinaWeatherWarningClient(
+        FakeHTTPSession({"alerts": [named, _active_feed_row()]})
+    )
+    snapshot = await client.async_fetch_active_warnings()
+    assert snapshot["warnings"][0] == named
+    assert snapshot["warnings"][1]["alarmId"] == "synthetic-alarm"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "var another = {};", "var alarminfo = {data: []};",
+        'var alarminfo={"data":[]}; other()', "<html>server error</html>",
+        {}, {"data": None}, {"data": [None]}, {"data": [{}]},
+        {"count": "1", "data": []},
+        {"data": [[None] * 7]},
+        {"data": [_active_feed_row(filename="bad-filename.html")]},
+        {"data": [_active_feed_row(filename="101000000-20260230090000-0301.html")]},
+        {"data": [_active_feed_row(latitude="invalid")]},
+        {"data": [_active_feed_row(), _active_feed_row(title="")]},
+        {"data": [_active_feed_row(title="合成地区气象台发布蓝色预警")]},
+    ],
+)
+async def test_malformed_feed_is_rejected_as_a_whole(payload) -> None:
+    client = ChinaWeatherWarningClient(FakeHTTPSession(payload))
+    with pytest.raises(ValueError):
+        await client.async_fetch_active_warnings()
 
 
 async def test_concrete_client_rejects_malformed_legacy_records() -> None:
@@ -279,6 +354,62 @@ async def test_nationwide_failure_isolated_and_recovers_from_stale_snapshot(
     await coordinator.async_refresh()
     assert [warning["id"] for warning in coordinator.data["warnings"]] == ["red-2"]
     assert coordinator.data["dataset_status"]["state"] == "fresh"
+
+
+async def test_timestamp_less_nationwide_snapshot_has_a_bounded_lifetime(
+    hass, monkeypatch,
+) -> None:
+    client = FakeNationwideWarningClient({"warnings": [_warning("blue-1", "blue")]})
+    coordinator = NationwideWarningCoordinator(hass, _config_entry(), client)
+    clock = MutableClock(datetime(2026, 7, 14, tzinfo=timezone.utc))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+    await coordinator.async_refresh()
+    initial = {
+        "provider_time": None, "last_success_time": clock.now().isoformat(),
+        "last_update_result": "success", "state": "fresh",
+    }
+    assert coordinator.detail_contract["dataset_status"] == initial
+    before_receipt = clock.now() - timedelta(seconds=1)
+    assert coordinator._dataset_status(before_receipt)["state"] == "stale"
+
+    clock.advance(timedelta(minutes=29, seconds=59))
+    assert coordinator._dataset_status(clock.now()) == initial
+    clock.advance(timedelta(seconds=1))
+    assert coordinator._dataset_status(clock.now()) == {**initial, "state": "stale"}
+
+    client.response = RuntimeError("synthetic failure")
+    await coordinator.async_refresh()
+    assert coordinator.detail_contract["dataset_status"] == {
+        **initial, "last_update_result": "failed", "state": "stale",
+    }
+    assert [warning["id"] for warning in coordinator.data["warnings"]] == ["blue-1"]
+
+    client.response = {"warnings": []}
+    clock.advance(timedelta(minutes=30))
+    await coordinator.async_refresh()
+    assert coordinator.detail_contract["dataset_status"] == {
+        **initial, "last_success_time": clock.now().isoformat(),
+    }
+    assert coordinator.data["summary"]["warning_count"] == 0
+
+
+@pytest.mark.parametrize("invalid", [{}, {"warnings": [_warning("red-1", "red"), None]}])
+async def test_invalid_nationwide_snapshot_preserves_recent_success(
+    hass, monkeypatch, invalid,
+) -> None:
+    client = FakeNationwideWarningClient({"warnings": [_warning("blue-1", "blue")]})
+    coordinator = NationwideWarningCoordinator(hass, _config_entry(), client)
+    clock = MutableClock(datetime(2026, 7, 14, tzinfo=timezone.utc))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+    await coordinator.async_refresh()
+    clock.advance(timedelta(minutes=1))
+    client.response = invalid
+    await coordinator.async_refresh()
+    assert [warning["id"] for warning in coordinator.data["warnings"]] == ["blue-1"]
+    assert coordinator.data["dataset_status"] == {
+        "state": "stale", "last_update_result": "failed",
+        "last_success_time": "2026-07-14T00:00:00+00:00", "provider_time": None,
+    }
 
 
 async def test_nationwide_peak_detail_contract_never_silently_truncates(

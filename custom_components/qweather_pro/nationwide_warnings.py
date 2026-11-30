@@ -177,14 +177,12 @@ class NationwideWarningCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Validate the narrow client contract and preserve every supplied alert."""
         if not isinstance(response, Mapping):
             raise ValueError("China Weather returned a non-object warning snapshot")
-        raw_warnings = response.get("warnings", response.get("alerts", []))
+        raw_warnings = response.get("warnings", response.get("alerts"))
         if not isinstance(raw_warnings, list):
             raise ValueError("China Weather warning snapshot did not contain a list")
-        warnings = [
-            cls._normalize_warning(alert)
-            for alert in raw_warnings
-            if isinstance(alert, Mapping)
-        ]
+        if not all(isinstance(alert, Mapping) for alert in raw_warnings):
+            raise ValueError("China Weather warning snapshot contained a malformed record")
+        warnings = [cls._normalize_warning(alert) for alert in raw_warnings]
         return {
             "source": CHINA_WEATHER_SOURCE,
             "provider_time": cls._provider_time(response),
@@ -211,15 +209,17 @@ class NationwideWarningCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             provider_time = None
         else:
             provider_time = self._snapshot["provider_time"]
-            provider_timestamp = self._parse_provider_time(provider_time)
-            if self._last_update_result == "failed":
-                state = "stale"
-            elif provider_timestamp is None:
-                state = "unavailable"
-            elif timedelta(0) <= now - provider_timestamp < NATIONWIDE_WARNING_INTERVAL:
-                state = "fresh"
-            else:
-                state = "stale"
+            freshness_time = (
+                self._parse_provider_time(provider_time)
+                if provider_time is not None else self._last_success_time
+            )
+            state = (
+                "fresh"
+                if self._last_update_result == "success"
+                and freshness_time is not None
+                and timedelta(0) <= now - freshness_time < NATIONWIDE_WARNING_INTERVAL
+                else "stale"
+            )
         return {
             "provider_time": provider_time,
             "last_success_time": (

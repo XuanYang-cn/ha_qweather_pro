@@ -269,7 +269,7 @@ async def test_full_config_entry_uses_programmable_offline_clients(
     }
     assert entry.runtime_data.nationwide_warning_coordinator.data["dataset_status"][
         "state"
-    ] == "unavailable"
+    ] == "fresh"
     assert len(entities) == 9
     assert {entity.unique_id for entity in entities} == {
         f"{entry.entry_id}_aqi",
