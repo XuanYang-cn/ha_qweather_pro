@@ -17,9 +17,13 @@ PUBLIC_ENTITY_IDS: Mapping[str, str] = {
     "daily_rain_guidance": "sensor.household_weather_daily_rain_guidance",
     "precipitation_summary": "sensor.household_weather_precipitation_summary",
     "weather_summary": "sensor.household_weather_summary",
-    "nationwide_warning_summary": "sensor.household_weather_nationwide_warning_summary",
-    "nationwide_warning_details": "sensor.household_weather_nationwide_warning_details",
 }
+RETIRED_PUBLIC_ENTITY_KEYS: frozenset[str] = frozenset(
+    {
+        "nationwide_warning_summary",
+        "nationwide_warning_details",
+    }
+)
 
 
 class EntityIdentityMigrationError(RuntimeError):
@@ -116,3 +120,27 @@ def migrate_public_entity_ids(registry: Any, config_entry_id: str) -> tuple[str,
             "QWeather public entity migration did not complete"
         ) from error
     return tuple(key for key, _, _ in planned)
+
+
+def remove_retired_public_entities(registry: Any, config_entry_id: str) -> tuple[str, ...]:
+    """Remove retired integration entities owned by the config entry."""
+    if not hasattr(registry, "entities") or not hasattr(registry, "async_remove"):
+        return ()
+    prefix = f"{config_entry_id}_"
+    removed: list[str] = []
+    for entry in list(er.async_entries_for_config_entry(registry, config_entry_id)):
+        unique_id = getattr(entry, "unique_id", None)
+        entity_id = getattr(entry, "entity_id", None)
+        if (
+            getattr(entry, "platform", None) != DOMAIN
+            or not isinstance(unique_id, str)
+            or not unique_id.startswith(prefix)
+            or not isinstance(entity_id, str)
+        ):
+            continue
+        key = unique_id.removeprefix(prefix)
+        if key not in RETIRED_PUBLIC_ENTITY_KEYS:
+            continue
+        registry.async_remove(entity_id)
+        removed.append(key)
+    return tuple(removed)

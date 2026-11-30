@@ -12,7 +12,9 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.qweather_pro.entity_identity import (
     EntityIdentityMigrationError,
     PUBLIC_ENTITY_IDS,
+    RETIRED_PUBLIC_ENTITY_KEYS,
     migrate_public_entity_ids,
+    remove_retired_public_entities,
 )
 
 
@@ -52,6 +54,9 @@ class _Registry:
             raise ValueError("entity disappeared during migration")
         entry.entity_id = new_entity_id
         return entry
+
+    def async_remove(self, entity_id: str) -> None:
+        self._entries[:] = [entry for entry in self._entries if entry.entity_id != entity_id]
 
 
 def _legacy_entity_id(key: str, canonical: str) -> str:
@@ -184,3 +189,73 @@ def test_restores_prior_ids_if_a_registry_write_fails_mid_migration() -> None:
         migrate_public_entity_ids(registry, "synthetic-entry")
 
     assert _entity_ids(registry) == original
+
+
+def test_public_entity_ids_exclude_retired_nationwide_entities() -> None:
+    assert len(PUBLIC_ENTITY_IDS) == 7
+    assert "nationwide_warning_summary" not in PUBLIC_ENTITY_IDS
+    assert "nationwide_warning_details" not in PUBLIC_ENTITY_IDS
+
+
+def test_remove_retired_public_entities_removes_only_retired_keys_for_entry() -> None:
+    retired_entries = [
+        _Entry(
+            entity_id=f"sensor.household_weather_{key}",
+            unique_id=f"synthetic-entry_{key}",
+        )
+        for key in sorted(RETIRED_PUBLIC_ENTITY_KEYS)
+    ]
+    other_entry = _Entry(
+        entity_id="sensor.other_entry_nationwide",
+        unique_id="other-entry_nationwide_warning_summary",
+        config_entry_id="other-entry",
+    )
+    registry = _Registry([*_public_entries(canonical=True), *retired_entries, other_entry])
+
+    removed = remove_retired_public_entities(registry, "synthetic-entry")
+
+    assert removed == tuple(sorted(RETIRED_PUBLIC_ENTITY_KEYS))
+    assert remove_retired_public_entities(registry, "synthetic-entry") == ()
+    assert set(_entity_ids(registry)) == {
+        *(f"synthetic-entry_{key}" for key in PUBLIC_ENTITY_IDS),
+        "other-entry_nationwide_warning_summary",
+    }
+
+
+async def test_remove_retired_public_entities_in_real_home_assistant_registry(hass) -> None:
+    entry = SimpleNamespace(
+        entry_id="synthetic-entry",
+        disabled_by=None,
+        pref_disable_new_entities=False,
+        subentries={},
+    )
+    hass.config_entries.async_get_entry = lambda entry_id: (
+        entry if entry_id == entry.entry_id else None
+    )
+    dr.async_setup(hass)
+    registry = er.async_get(hass)
+    await dr.async_load(hass, load_empty=True)
+    await registry.async_load(load_empty=True)
+    for key, entity_id in PUBLIC_ENTITY_IDS.items():
+        domain, _ = entity_id.split(".", 1)
+        registry.async_get_or_create(
+            domain,
+            "qweather_pro",
+            f"{entry.entry_id}_{key}",
+            config_entry=entry,
+            suggested_object_id=entity_id.split(".", 1)[1],
+        )
+    for key in sorted(RETIRED_PUBLIC_ENTITY_KEYS):
+        registry.async_get_or_create(
+            "sensor",
+            "qweather_pro",
+            f"{entry.entry_id}_{key}",
+            config_entry=entry,
+            suggested_object_id=f"household_weather_{key}",
+        )
+
+    removed = remove_retired_public_entities(registry, entry.entry_id)
+    remaining = er.async_entries_for_config_entry(registry, entry.entry_id)
+
+    assert set(removed) == set(RETIRED_PUBLIC_ENTITY_KEYS)
+    assert {item.entity_id for item in remaining} == set(PUBLIC_ENTITY_IDS.values())

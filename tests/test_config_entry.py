@@ -12,6 +12,8 @@ from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_HOST
 from homeassistant.exceptions import ConfigEntryNotReady
 
+from homeassistant.helpers import device_registry as dr, entity_registry as er
+
 import custom_components.qweather_pro as integration
 from custom_components.qweather_pro.clients import ProviderClients
 from custom_components.qweather_pro.const import (
@@ -34,9 +36,12 @@ from custom_components.qweather_pro.const import (
     DOMAIN,
     PLATFORMS,
 )
-from custom_components.qweather_pro.entity_identity import PUBLIC_ENTITY_IDS
+from custom_components.qweather_pro.entity_identity import (
+    PUBLIC_ENTITY_IDS,
+    RETIRED_PUBLIC_ENTITY_KEYS,
+)
 
-from .fakes import FakeNationwideWarningClient, FakeQWeatherClient
+from .fakes import FakeQWeatherClient
 
 
 class MutableClock:
@@ -215,23 +220,7 @@ async def test_full_config_entry_uses_programmable_offline_clients(
 ) -> None:
     """Load all platforms through the public setup and first-refresh path."""
     qweather = FakeQWeatherClient()
-    nationwide_snapshot = {
-        "source": "China Weather",
-        "warnings": [
-            {
-                "alarmId": "synthetic-warning",
-                "provinceName": "合成地区",
-                "signaltype": "暴雨",
-                "signallevel": "orange",
-                "title": "合成地区暴雨橙色预警",
-                "issueTime": "2026-07-14T08:00+08:00",
-                "startTime": "2026-07-14T08:00+08:00",
-                "endTime": "2026-07-14T12:00+08:00",
-            }
-        ],
-    }
-    nationwide = FakeNationwideWarningClient(nationwide_snapshot)
-    clients = ProviderClients(qweather=qweather, nationwide_warnings=nationwide)
+    clients = ProviderClients(qweather=qweather)
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
@@ -259,25 +248,14 @@ async def test_full_config_entry_uses_programmable_offline_clients(
         ("120.00,30.00", "zh"),
         ("synthetic-city", "zh"),
     ]
-    assert nationwide.calls == 1
     assert entry.runtime_data.data["now"]["temp"] == 24.0
     assert "nationwide_warnings" not in entry.runtime_data.data
-    assert entry.runtime_data.nationwide_warning_coordinator.data["summary"] == {
-        "warning_count": 1,
-        "orange_red_count": 1,
-        "highest_level": "orange",
-    }
-    assert entry.runtime_data.nationwide_warning_coordinator.data["dataset_status"][
-        "state"
-    ] == "fresh"
-    assert len(entities) == 9
+    assert len(entities) == 7
     assert {entity.unique_id for entity in entities} == {
         f"{entry.entry_id}_aqi",
         f"{entry.entry_id}_today_temp_range",
         f"{entry.entry_id}_warning_info",
         f"{entry.entry_id}_daily_rain_guidance",
-        f"{entry.entry_id}_nationwide_warning_summary",
-        f"{entry.entry_id}_nationwide_warning_details",
         f"{entry.entry_id}_precipitation_summary",
         f"{entry.entry_id}_weather_summary",
         f"{entry.entry_id}_weather",
@@ -294,16 +272,6 @@ async def test_full_config_entry_uses_programmable_offline_clients(
         for entity in entities
         if entity.unique_id == f"{entry.entry_id}_precipitation_summary"
     )
-    nationwide_summary = next(
-        entity
-        for entity in entities
-        if entity.unique_id == f"{entry.entry_id}_nationwide_warning_summary"
-    )
-    nationwide_details = next(
-        entity
-        for entity in entities
-        if entity.unique_id == f"{entry.entry_id}_nationwide_warning_details"
-    )
     rain_guidance = next(
         entity
         for entity in entities
@@ -314,17 +282,54 @@ async def test_full_config_entry_uses_programmable_offline_clients(
     assert aqi.extra_state_attributes["dataset_status"]["air"]["state"] == "fresh"
     assert aqi.extra_state_attributes["primary_pollutant"] == "unknown"
     assert precipitation.native_value is None
-    assert nationwide_summary.native_value == "orange"
-    assert nationwide_summary.extra_state_attributes["orange_red_count"] == 1
-    assert nationwide_details.native_value == 1
-    assert nationwide_details.extra_state_attributes["transport"] == "entity_attribute"
-    assert nationwide_details.extra_state_attributes["warnings"][0]["source"] == "China Weather"
     assert rain_guidance.native_value == "unconfirmed"
     assert rain_guidance.extra_state_attributes["hourly_status"]["state"] == "fresh"
     hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
         entry, PLATFORMS
     )
     assert f"{DOMAIN}_assets" not in hass.data
+
+
+async def test_setup_entry_removes_retired_nationwide_entities_from_registry(
+    hass,
+    monkeypatch,
+) -> None:
+    """Upgrading to the retired nationwide contract cleans legacy registry entries."""
+    entry = _config_entry()
+    hass.config_entries.async_get_entry = lambda entry_id: (
+        entry if entry_id == entry.entry_id else None
+    )
+    dr.async_setup(hass)
+    registry = er.async_get(hass)
+    await dr.async_load(hass, load_empty=True)
+    await registry.async_load(load_empty=True)
+    for key, entity_id in PUBLIC_ENTITY_IDS.items():
+        domain, _ = entity_id.split(".", 1)
+        registry.async_get_or_create(
+            domain,
+            DOMAIN,
+            f"{entry.entry_id}_{key}",
+            config_entry=entry,
+            suggested_object_id=entity_id.split(".", 1)[1],
+        )
+    for key in sorted(RETIRED_PUBLIC_ENTITY_KEYS):
+        registry.async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{entry.entry_id}_{key}",
+            config_entry=entry,
+            suggested_object_id=f"household_weather_{key}",
+        )
+
+    qweather = FakeQWeatherClient()
+    entities = _capture_platform_entities(hass)
+    _patch_provider_clients(monkeypatch, ProviderClients(qweather=qweather))
+
+    assert await integration.async_setup_entry(hass, entry)
+
+    remaining = er.async_entries_for_config_entry(registry, entry.entry_id)
+    assert {item.entity_id for item in remaining} == set(PUBLIC_ENTITY_IDS.values())
+    assert {entity.entity_id for entity in entities} == set(PUBLIC_ENTITY_IDS.values())
 
 
 @pytest.mark.parametrize(
@@ -368,7 +373,7 @@ async def test_daily_rain_guidance_with_next_hour_forecast(
     }
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(
-        monkeypatch, ProviderClients(qweather, FakeNationwideWarningClient({})),
+        monkeypatch, ProviderClients(qweather),
     )
     monkeypatch.setattr(
         integration.QWeatherUpdateCoordinator, "_now", lambda _: refresh_time,
@@ -403,10 +408,7 @@ async def test_warning_info_exposes_one_atomic_household_contract(
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
@@ -488,10 +490,7 @@ async def test_missing_warning_jurisdiction_is_distinct_from_a_successful_clear(
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry(include_warning_jurisdiction=False)
 
@@ -529,10 +528,7 @@ async def test_mismatched_city_and_district_source_times_are_an_atomic_contract_
     }
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -562,10 +558,7 @@ async def test_existing_entry_with_a_mismatched_structured_location_fails_before
             }
         ],
     }
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry(include_warning_jurisdiction=False)
 
@@ -577,77 +570,13 @@ async def test_existing_entry_with_a_mismatched_structured_location_fails_before
     assert qweather.calls == ["location"]
 
 
-async def test_nationwide_warning_failure_does_not_degrade_qweather_data(
-    hass,
-    monkeypatch,
-) -> None:
-    """China Weather can be unavailable while every QWeather dataset remains fresh."""
-    qweather = FakeQWeatherClient()
-    _patch_provider_clients(
-        monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient(
-                RuntimeError("synthetic nationwide failure")
-            ),
-        ),
-    )
-    entry = _config_entry()
-
-    assert await integration.async_setup_entry(hass, entry)
-
-    assert entry.runtime_data.data["dataset_status"]["now"]["state"] == "fresh"
-    nationwide_data = entry.runtime_data.nationwide_warning_coordinator.data
-    assert nationwide_data["dataset_status"]["state"] == "unavailable"
-    assert nationwide_data["warnings"] == []
-    assert qweather.calls == [
-        "location",
-        "now",
-        "daily",
-        "hourly",
-        "air",
-        "indices",
-        "location",
-        "warning",
-        "warning",
-    ]
-
-
-async def test_qweather_refresh_does_not_drive_the_nationwide_warning_client(
-    hass,
-    monkeypatch,
-) -> None:
-    """The separate 30-minute coordinator is not called on a 10-minute refresh."""
-    qweather = FakeQWeatherClient()
-    nationwide = FakeNationwideWarningClient({"warnings": []})
-    _patch_provider_clients(
-        monkeypatch,
-        ProviderClients(qweather=qweather, nationwide_warnings=nationwide),
-    )
-    entry = _config_entry()
-    assert await integration.async_setup_entry(hass, entry)
-    coordinator = entry.runtime_data
-    initial_success = coordinator.data["dataset_status"]["now"]["last_success_time"]
-    clock = MutableClock(datetime.fromisoformat(initial_success))
-    monkeypatch.setattr(coordinator, "_now", clock.now)
-
-    clock.advance(timedelta(minutes=10))
-    await coordinator.async_refresh()
-
-    assert nationwide.calls == 1
-    assert qweather.calls.count("now") == 2
-
-
 async def test_weather_datasets_keep_independent_stale_and_recovery_states(
     hass,
     monkeypatch,
 ) -> None:
     """A failed current-weather refresh cannot make other datasets look failed."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -711,10 +640,7 @@ async def test_unchanged_hourly_provider_observation_stays_fresh_until_expiry(
 ) -> None:
     """A provider's hourly observation remains usable between refresh polls."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -743,10 +669,7 @@ async def test_unchanged_hourly_observation_expires_after_one_hour(
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -777,10 +700,7 @@ async def test_air_snapshot_without_provider_time_expires_and_recovers(
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -843,7 +763,7 @@ async def test_air_envelope_timestamp_cannot_be_replaced_by_receipt_time(
     qweather = FakeQWeatherClient()
     qweather.responses["air"]["indexes"][0].pop("pubTime")
     _patch_provider_clients(
-        monkeypatch, ProviderClients(qweather, FakeNationwideWarningClient({})),
+        monkeypatch, ProviderClients(qweather),
     )
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
@@ -869,10 +789,7 @@ async def test_regressing_provider_observation_remains_stale(
 ) -> None:
     """A provider clock moving backward cannot create a newer weather snapshot."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -903,10 +820,7 @@ async def test_ancient_provider_observation_is_stale_on_first_refresh(
     qweather.responses["now"]["now"]["obsTime"] = "2026-07-13T08:00+08:00"
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -929,10 +843,7 @@ async def test_future_provider_observation_is_stale_on_first_refresh(
     qweather.responses["now"]["now"]["obsTime"] = "2026-07-14T08:01+08:00"
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -955,10 +866,7 @@ async def test_valid_observation_recovers_after_a_rejected_future_timestamp(
     qweather.responses["now"]["now"]["obsTime"] = "2026-07-14T08:01+08:00"
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -983,10 +891,7 @@ async def test_future_observation_preserves_last_snapshot_then_recovers(
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1025,10 +930,7 @@ async def test_dataset_freshness_expires_with_provider_time(
         qweather.responses[category]["updateTime"] = near_expiry
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1052,10 +954,7 @@ async def test_current_weather_is_not_requested_before_its_10_minute_due_time(
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1093,10 +992,7 @@ async def test_local_warning_contract_preserves_all_active_warning_fields(
     )
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1148,10 +1044,7 @@ async def test_warning_failure_without_snapshot_is_unconfirmed(
     qweather.responses["warning"] = {"code": "429"}
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1179,10 +1072,7 @@ async def test_warning_success_without_provider_timestamp_is_fresh(
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
 
     entry = _config_entry()
@@ -1217,10 +1107,7 @@ async def test_warning_failure_retains_snapshot_until_successful_clear(
     qweather.responses["warning"]["alerts"] = [_warning("rain-1")]
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1253,10 +1140,7 @@ async def test_warning_successful_empty_and_expired_items_clear_active_state(
     qweather.responses["warning"]["alerts"] = [_warning("rain-1")]
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
 
@@ -1298,10 +1182,7 @@ async def test_warning_successful_empty_without_provider_time_is_confirmed_clear
     """A provider success can confirm a clear even without a source timestamp."""
     qweather = FakeQWeatherClient()
     qweather.responses["warning"]["alerts"] = [_warning("rain-1")]
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
@@ -1350,10 +1231,7 @@ async def test_successful_warning_snapshot_replaces_disappeared_hazards(
     )
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
@@ -1413,10 +1291,7 @@ async def test_unchanged_success_is_stale_not_a_request_failure(
     }
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
@@ -1446,10 +1321,7 @@ async def test_successful_disappearance_records_the_hazard_change_time(
     )
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
@@ -1479,10 +1351,7 @@ async def test_warning_sensor_marks_initial_failure_as_unconfirmed(
     """The public warning sensor does not translate an initial failure to clear."""
     qweather = FakeQWeatherClient()
     qweather.responses["warning"] = {"code": "429"}
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
@@ -1504,10 +1373,7 @@ async def test_refresh_schedule_uses_fixed_10_and_60_minute_contract(
 ) -> None:
     """The public refresh path requests 24 hours and 7 days on the fixed cadence."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1539,10 +1405,7 @@ async def test_warning_refreshes_on_its_own_30_minute_cadence(
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
@@ -1568,10 +1431,7 @@ async def test_failed_60_minute_dataset_waits_for_its_next_scheduled_attempt(
 ) -> None:
     """A failed daily refresh remains stale without a 10-minute retry loop."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1601,10 +1461,7 @@ async def test_all_core_endpoint_failures_without_snapshots_block_entry_setup(
     qweather = FakeQWeatherClient()
     for category in ("now", "daily", "hourly", "air"):
         qweather.responses[category] = {"code": "401"}
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
 
     with pytest.raises(ConfigEntryNotReady):
@@ -1621,10 +1478,7 @@ async def test_timeout_without_snapshots_blocks_entry_setup(
         qweather.responses[category] = asyncio.TimeoutError()
     _patch_provider_clients(
         monkeypatch,
-        ProviderClients(
-            qweather=qweather,
-            nationwide_warnings=FakeNationwideWarningClient({}),
-        ),
+        ProviderClients(qweather=qweather),
     )
 
     with pytest.raises(ConfigEntryNotReady):
@@ -1637,10 +1491,7 @@ async def test_cached_auth_error_marks_only_the_current_dataset_stale(
 ) -> None:
     """An authentication response retains the last observation as stale data."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1668,10 +1519,7 @@ async def test_all_core_failures_keep_each_existing_snapshot_stale(
 ) -> None:
     """A complete provider outage cannot turn cached data into a fresh update."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1706,10 +1554,7 @@ async def test_missing_air_snapshot_is_unavailable_without_a_default_aqi(
     """A failed first air request cannot become a zero or favourable AQI."""
     qweather = FakeQWeatherClient()
     qweather.responses["air"] = {"code": "429"}
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1740,10 +1585,7 @@ async def test_malformed_air_index_rejects_the_snapshot(
     """An unusable primary index cannot establish a successful air snapshot."""
     qweather = FakeQWeatherClient()
     qweather.responses["air"]["indexes"] = indexes
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1775,10 +1617,7 @@ async def test_one_endpoint_failure_does_not_mask_other_dataset_states(
 ) -> None:
     """A provider error only makes its own cached dataset stale."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1809,10 +1648,7 @@ async def test_forecast_fields_remain_unknown_when_the_provider_omits_them(
 ) -> None:
     """Missing forecast values are not turned into zero or a weather condition."""
     qweather = FakeQWeatherClient()
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1838,10 +1674,7 @@ async def test_incomplete_forecast_payload_is_unavailable_not_fresh(
     qweather = FakeQWeatherClient()
     qweather.responses["daily"]["daily"] = qweather.responses["daily"]["daily"][:6]
     qweather.responses["hourly"]["hourly"] = qweather.responses["hourly"]["hourly"][:23]
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
@@ -1871,10 +1704,7 @@ async def test_aqi_values_preserve_provider_thresholds(
             },
         }
     )
-    clients = ProviderClients(
-        qweather=qweather,
-        nationwide_warnings=FakeNationwideWarningClient({}),
-    )
+    clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
     entry = _config_entry()
 
