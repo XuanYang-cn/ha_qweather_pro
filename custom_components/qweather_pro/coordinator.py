@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -134,6 +135,20 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return isinstance(response.get("daily"), list) and len(response["daily"]) >= 7
         if category == "hourly":
             return isinstance(response.get("hourly"), list) and len(response["hourly"]) >= 24
+        if category == "air":
+            indexes = response.get("indexes")
+            if (
+                not isinstance(indexes, list)
+                or not indexes
+                or not isinstance(indexes[0], Mapping)
+            ):
+                return False
+            aqi = indexes[0].get("aqi")
+            return (
+                isinstance(aqi, (int, float))
+                and not isinstance(aqi, bool)
+                and isfinite(aqi)
+            )
         if category == "warning":
             return isinstance(response.get("alerts"), list)
         return True
@@ -161,7 +176,9 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if category == "air":
             indexes = response.get("indexes")
             if isinstance(indexes, list) and indexes and isinstance(indexes[0], Mapping):
-                return indexes[0].get("pubTime") or indexes[0].get("updateTime")
+                provider_time = indexes[0].get("pubTime") or indexes[0].get("updateTime")
+                if provider_time:
+                    return provider_time
         metadata = response.get("metadata")
         if isinstance(metadata, Mapping):
             provider_time = metadata.get("updateTime") or metadata.get("publishTime")
@@ -213,17 +230,17 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 state = "stale"
             elif last_success is None:
                 state = "unavailable"
-            elif provider_timestamp is None:
-                # The warning endpoint can authoritatively return the current
-                # alert set without a snapshot timestamp. A successful query is
-                # fresh only for its normal refresh interval; other datasets
-                # still require their provider timestamp.
+            elif provider_timestamp is None and category in {"warning", "air"}:
+                # Both endpoints can return a current snapshot without a source time.
                 state = (
                     "fresh"
-                    if category == "warning"
+                    if result == "success"
+                    and provider_time is None
                     and self._timestamp_is_current(category, last_success, now)
-                    else "unavailable"
+                    else "stale"
                 )
+            elif provider_timestamp is None:
+                state = "unavailable"
             elif not self._timestamp_is_current(category, provider_timestamp, now):
                 state = "stale"
             else:
@@ -554,7 +571,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 provider_time = self._provider_time_from_response(category, response)
                 provider_timestamp = self._parse_provider_time(provider_time)
                 previous_provider_timestamp = self._latest_provider_times.get(category)
-                if category in STATUS_DATASETS and provider_timestamp is None:
+                if category == "air" and provider_time is None:
+                    self._cache_data[category] = dict(response)
+                    self._last_success_times[category] = refresh_time
+                    self._last_update_results[category] = "success"
+                elif category == "air" and provider_timestamp is None:
+                    self._last_update_results[category] = "failed"
+                elif category in STATUS_DATASETS and provider_timestamp is None:
                     if previous_provider_timestamp is None:
                         self._cache_data[category] = dict(response)
                         self._last_update_results[category] = "unavailable"

@@ -93,6 +93,7 @@ SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
         attr_fn=lambda data: {
             # 基础数据
             "aqi_value": (aqi := data.get("aqi", {})).get("aqi"),
+            "aqi_category": aqi.get("category"),
             "aqi_level": aqi.get("level"),
             "primary_pollutant": aqi.get("primary") or "unknown",
 

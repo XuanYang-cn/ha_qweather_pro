@@ -767,11 +767,11 @@ async def test_unchanged_hourly_observation_expires_after_one_hour(
     }
 
 
-async def test_air_snapshot_without_provider_time_remains_unavailable(
+async def test_air_snapshot_without_provider_time_expires_and_recovers(
     hass,
     monkeypatch,
 ) -> None:
-    """AQI without source time fails closed rather than using local receipt time."""
+    """Only a usable Air v1 response starts a new 60-minute freshness window."""
     qweather = FakeQWeatherClient()
     qweather.responses["air"]["indexes"][0].pop("pubTime")
     entities = _capture_platform_entities(hass)
@@ -789,10 +789,78 @@ async def test_air_snapshot_without_provider_time_remains_unavailable(
     aqi_sensor = next(
         entity for entity in entities if entity.unique_id == f"{entry.entry_id}_aqi"
     )
-    air_status = aqi_sensor.extra_state_attributes["dataset_status"]["air"]
-    assert air_status["provider_time"] is None
-    assert air_status["last_update_result"] == "unavailable"
-    assert air_status["state"] == "unavailable"
+    coordinator = entry.runtime_data
+    clock = MutableClock(datetime(2026, 7, 14, tzinfo=timezone.utc))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+    initial = {
+        "provider_time": None,
+        "last_success_time": clock.now().isoformat(),
+        "last_update_result": "success",
+        "state": "fresh",
+    }
+    attrs = aqi_sensor.extra_state_attributes
+    assert attrs["dataset_status"]["air"] == initial
+    assert aqi_sensor.native_value == attrs["aqi_category"] == "优"
+    assert attrs["aqi_value"] == 42
+    assert attrs["aqi_level"] == "1"
+
+    clock.advance(timedelta(minutes=59, seconds=59))
+    await coordinator.async_refresh()
+    assert aqi_sensor.extra_state_attributes["dataset_status"]["air"] == initial
+    clock.advance(timedelta(seconds=1))
+    assert coordinator._dataset_statuses(clock.now())["air"] == {
+        **initial, "state": "stale",
+    }
+
+    qweather.responses["air"]["indexes"] = []
+    await coordinator.async_refresh()
+    attrs = aqi_sensor.extra_state_attributes
+    assert attrs["dataset_status"]["air"] == {
+        **initial, "state": "stale", "last_update_result": "failed",
+    }
+    assert attrs["aqi_value"] == 42
+    assert aqi_sensor.native_value == attrs["aqi_category"] == "优"
+
+    clock.advance(timedelta(hours=1))
+    qweather.responses["air"]["indexes"] = [{"aqi": 72.5, "level": "2", "category": "良"}]
+    await coordinator.async_refresh()
+    attrs = aqi_sensor.extra_state_attributes
+    assert attrs["dataset_status"]["air"] == {
+        **initial, "last_success_time": clock.now().isoformat(),
+    }
+    assert attrs["aqi_value"] == 72.5
+    assert aqi_sensor.native_value == attrs["aqi_category"] == "良"
+    assert attrs["aqi_level"] == "2"
+
+
+@pytest.mark.parametrize(
+    ("provider_time", "result"),
+    [("2026-07-13T06:00Z", "stale"), ("invalid-time", "failed")],
+)
+async def test_air_envelope_timestamp_cannot_be_replaced_by_receipt_time(
+    hass, monkeypatch, provider_time, result,
+) -> None:
+    qweather = FakeQWeatherClient()
+    qweather.responses["air"]["indexes"][0].pop("pubTime")
+    _patch_provider_clients(
+        monkeypatch, ProviderClients(qweather, FakeNationwideWarningClient({})),
+    )
+    entry = _config_entry()
+    assert await integration.async_setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    clock = MutableClock(datetime(2026, 7, 14, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+
+    qweather.responses["air"]["metadata"]["updateTime"] = provider_time
+    qweather.responses["air"]["indexes"][0]["aqi"] = 88
+    await coordinator.async_refresh()
+    assert coordinator.data["dataset_status"]["air"] == {
+        "state": "stale",
+        "last_update_result": result,
+        "last_success_time": "2026-07-14T00:00:00+00:00",
+        "provider_time": None,
+    }
+    assert coordinator.data["aqi"]["aqi"] == 42
 
 
 async def test_regressing_provider_observation_remains_stale(
@@ -1656,15 +1724,22 @@ async def test_missing_air_snapshot_is_unavailable_without_a_default_aqi(
     }
 
 
-async def test_missing_aqi_field_is_fresh_unknown_not_an_endpoint_failure(
+@pytest.mark.parametrize(
+    "indexes",
+    [
+        None, [], {}, [None], [{}], [{"pubTime": "2026-07-14T08:00+08:00"}],
+        [{"aqi": None}, {"aqi": 42}], [{"aqi": True}], [{"aqi": "42"}],
+        [{"aqi": float("inf")}], [{"aqi": float("nan")}],
+    ],
+)
+async def test_malformed_air_index_rejects_the_snapshot(
     hass,
     monkeypatch,
+    indexes,
 ) -> None:
-    """A successful response without AQI is distinct from a failed response."""
+    """An unusable primary index cannot establish a successful air snapshot."""
     qweather = FakeQWeatherClient()
-    qweather.responses["air"]["indexes"] = [
-        {"pubTime": "2026-07-14T08:00+08:00"}
-    ]
+    qweather.responses["air"]["indexes"] = indexes
     clients = ProviderClients(
         qweather=qweather,
         nationwide_warnings=FakeNationwideWarningClient({}),
@@ -1674,15 +1749,13 @@ async def test_missing_aqi_field_is_fresh_unknown_not_an_endpoint_failure(
 
     assert await integration.async_setup_entry(hass, entry)
 
-    assert entry.runtime_data.data["aqi"] == {
-        "aqi": None,
-        "category": None,
-        "level": None,
-        "primary": None,
-        "health_effect": None,
-        "health_advice": None,
+    assert entry.runtime_data.data["aqi"] == {}
+    assert entry.runtime_data.data["dataset_status"]["air"] == {
+        "provider_time": None,
+        "last_success_time": None,
+        "last_update_result": "failed",
+        "state": "unavailable",
     }
-    assert entry.runtime_data.data["dataset_status"]["air"]["state"] == "fresh"
 
 
 @pytest.mark.parametrize(
@@ -1780,7 +1853,7 @@ async def test_incomplete_forecast_payload_is_unavailable_not_fresh(
     assert entry.runtime_data.data["dataset_status"]["hourly"]["state"] == "unavailable"
 
 
-@pytest.mark.parametrize("aqi", [42, 100, 101])
+@pytest.mark.parametrize("aqi", [0, 42, 100, 101])
 async def test_aqi_values_preserve_provider_thresholds(
     hass,
     monkeypatch,
