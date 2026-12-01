@@ -49,11 +49,13 @@ DATASET_INTERVALS = {
     "warning": timedelta(minutes=30),
     "indices": timedelta(minutes=180),
 }
-SOURCE_FRESHNESS_WINDOWS = {
-    **DATASET_INTERVALS,
-    # The provider's observation timestamp can advance hourly even though the
-    # current-weather endpoint is polled every ten minutes.
-    "now": timedelta(hours=1),
+DATA_VALIDITY_WINDOWS = {
+    "now": timedelta(hours=2),
+    "daily": timedelta(hours=12),
+    "hourly": timedelta(hours=4),
+    "air": timedelta(hours=3),
+    "warning": timedelta(hours=1),
+    "indices": timedelta(hours=6),
 }
 DATASET_GROUPS: dict[str, tuple[timedelta, tuple[str, ...]]] = {
     "now": (DATASET_INTERVALS["now"], ("now",)),
@@ -290,9 +292,25 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         timestamp: datetime,
         refresh_time: datetime,
     ) -> bool:
-        """Require a source timestamp to be within its freshness window."""
+        """Require a source timestamp to fall within its business validity window."""
         age = refresh_time - timestamp
-        return timedelta(0) <= age < SOURCE_FRESHNESS_WINDOWS[category]
+        return timedelta(0) <= age < DATA_VALIDITY_WINDOWS[category]
+
+    def _classify_timed_snapshot(
+        self,
+        category: str,
+        provider_timestamp: datetime,
+        refresh_time: datetime,
+    ) -> str:
+        """Classify a provider-timestamped snapshot uniformly across datasets."""
+        previous = self._latest_provider_times.get(category)
+        if previous is not None and provider_timestamp < previous:
+            return "unchanged"
+        if not self._timestamp_is_current(category, provider_timestamp, refresh_time):
+            if previous is not None and provider_timestamp == previous:
+                return "unchanged"
+            return "stale"
+        return "success"
 
     def _dataset_statuses(self, now: datetime) -> dict[str, dict[str, str | None]]:
         """Publish independent freshness and result state for public datasets."""
@@ -357,27 +375,19 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise WarningContractError("Warning source snapshots have different times")
         provider_time = city_time or district_time
         provider_timestamp = city_timestamp or district_timestamp
-        previous_provider_timestamp = self._latest_provider_times.get("warning")
-        if (
-            provider_timestamp is not None
-            and previous_provider_timestamp is not None
-            and provider_timestamp <= previous_provider_timestamp
-        ):
-            self._last_update_results["warning"] = "unchanged"
-            return
-        if provider_timestamp is not None and not self._timestamp_is_current(
-            "warning",
-            provider_timestamp,
-            refresh_time,
-        ):
-            if self._cache_data["warning"] is None:
-                self._cache_data["warning"] = {
-                    "metadata": {"updateTime": provider_time},
-                    "city_alerts": city_response["alerts"],
-                    "district_alerts": district_response["alerts"],
-                }
-            self._last_update_results["warning"] = "stale"
-            return
+        if provider_timestamp is not None:
+            outcome = self._classify_timed_snapshot(
+                "warning", provider_timestamp, refresh_time
+            )
+            if outcome != "success":
+                if outcome == "stale" and self._cache_data["warning"] is None:
+                    self._cache_data["warning"] = {
+                        "metadata": {"updateTime": provider_time},
+                        "city_alerts": city_response["alerts"],
+                        "district_alerts": district_response["alerts"],
+                    }
+                self._last_update_results["warning"] = outcome
+                return
 
         self._cache_data["warning"] = {
             "metadata": {"updateTime": provider_time} if provider_time else {},
@@ -639,44 +649,31 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cache_data[category] = dict(response)
             self._last_success_times[category] = refresh_time
             self._last_update_results[category] = "success"
-        elif category == "air" and provider_timestamp is None:
+            return
+        if category == "air" and provider_timestamp is None:
             self._last_update_results[category] = "failed"
-        elif category in STATUS_DATASETS and provider_timestamp is None:
+            return
+        if category in STATUS_DATASETS and provider_timestamp is None:
             if previous_provider_timestamp is None:
                 self._cache_data[category] = dict(response)
                 self._last_update_results[category] = "unavailable"
             else:
                 self._last_update_results[category] = "unchanged"
-        elif (
-            category == "now"
-            and previous_provider_timestamp == provider_timestamp
-            and self._timestamp_is_current(
+            return
+        if category in STATUS_DATASETS and provider_timestamp is not None:
+            outcome = self._classify_timed_snapshot(
                 category, provider_timestamp, refresh_time
             )
-        ):
-            self._cache_data[category] = dict(response)
-            self._last_success_times[category] = refresh_time
-            self._last_update_results[category] = "success"
-        elif (
-            category in STATUS_DATASETS
-            and previous_provider_timestamp is not None
-            and provider_timestamp <= previous_provider_timestamp
-        ):
-            self._last_update_results[category] = "unchanged"
-        elif category in STATUS_DATASETS and not self._timestamp_is_current(
-            category,
-            provider_timestamp,
-            refresh_time,
-        ):
-            if self._cache_data[category] is None:
-                self._cache_data[category] = dict(response)
-            self._last_update_results[category] = "stale"
-        else:
-            self._cache_data[category] = dict(response)
-            self._last_success_times[category] = refresh_time
-            self._last_update_results[category] = "success"
-            if provider_timestamp is not None:
-                self._latest_provider_times[category] = provider_timestamp
+            if outcome != "success":
+                if outcome == "stale" and self._cache_data[category] is None:
+                    self._cache_data[category] = dict(response)
+                self._last_update_results[category] = outcome
+                return
+        self._cache_data[category] = dict(response)
+        self._last_success_times[category] = refresh_time
+        self._last_update_results[category] = "success"
+        if provider_timestamp is not None:
+            self._latest_provider_times[category] = provider_timestamp
 
     async def _async_fetch_categories(
         self,

@@ -339,7 +339,7 @@ async def test_setup_entry_removes_retired_nationwide_entities_from_registry(
         ("19:04", {"icon": "100", "precip": "0.2"}, None, "rain_expected"),
         ("19:04", {"icon": "305"}, None, "rain_expected"),
         (
-            "19:04", {"icon": "100", "precip": "0", "obsTime": "2026-07-14T18:00Z"},
+            "19:04", {"icon": "100", "precip": "0", "obsTime": "2026-07-14T17:00Z"},
             None, "unconfirmed",
         ),
         ("19:04", None, None, "unconfirmed"),
@@ -661,11 +661,11 @@ async def test_unchanged_hourly_provider_observation_stays_fresh_until_expiry(
     }
 
 
-async def test_unchanged_hourly_observation_expires_after_one_hour(
+async def test_unchanged_current_observation_stays_fresh_then_expires_at_two_hours(
     hass,
     monkeypatch,
 ) -> None:
-    """Repeated current weather still fails closed after its source-age window."""
+    """Repeated current weather stays fresh for two hours, then fails closed."""
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
@@ -678,23 +678,68 @@ async def test_unchanged_hourly_observation_expires_after_one_hour(
     initial_status = coordinator.data["dataset_status"]["now"]
     clock = MutableClock(datetime.fromisoformat(initial_status["last_success_time"]))
     monkeypatch.setattr(coordinator, "_now", clock.now)
+
     clock.advance(timedelta(minutes=60))
-
-    await coordinator.async_refresh()
-
+    await coordinator.now_coordinator.async_refresh()
     assert coordinator.data["dataset_status"]["now"] == {
         "provider_time": "2026-07-14T08:00+08:00",
-        "last_success_time": initial_status["last_success_time"],
-        "last_update_result": "unchanged",
-        "state": "stale",
+        "last_success_time": clock.now().isoformat(),
+        "last_update_result": "success",
+        "state": "fresh",
     }
+
+    clock.advance(timedelta(minutes=60))
+    await coordinator.now_coordinator.async_refresh()
+    assert coordinator.data["dataset_status"]["now"]["provider_time"] == "2026-07-14T08:00+08:00"
+    assert coordinator.data["dataset_status"]["now"]["last_update_result"] == "unchanged"
+    assert coordinator.data["dataset_status"]["now"]["state"] == "stale"
+
+
+async def test_unchanged_daily_and_hourly_forecasts_stay_fresh_within_validity_windows(
+    hass,
+    monkeypatch,
+) -> None:
+    """Forecast datasets with unchanged updateTime obey independent 4h/12h windows."""
+    qweather = FakeQWeatherClient()
+    _patch_provider_clients(
+        monkeypatch,
+        ProviderClients(qweather=qweather),
+    )
+    entry = _config_entry()
+
+    assert await integration.async_setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    initial_time = datetime.fromisoformat(
+        coordinator.data["dataset_status"]["daily"]["last_success_time"]
+    )
+    clock = MutableClock(initial_time)
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+
+    clock.advance(timedelta(hours=2))
+    await coordinator.forecast_coordinator.async_refresh()
+    assert coordinator.data["dataset_status"]["hourly"]["state"] == "fresh"
+    assert coordinator.data["dataset_status"]["hourly"]["last_update_result"] == "success"
+    assert coordinator.data["dataset_status"]["daily"]["state"] == "fresh"
+    assert coordinator.data["dataset_status"]["daily"]["last_update_result"] == "success"
+
+    clock.advance(timedelta(hours=2))
+    await coordinator.forecast_coordinator.async_refresh()
+    assert coordinator.data["dataset_status"]["hourly"]["state"] == "stale"
+    assert coordinator.data["dataset_status"]["hourly"]["last_update_result"] == "unchanged"
+    assert coordinator.data["dataset_status"]["daily"]["state"] == "fresh"
+    assert coordinator.data["dataset_status"]["daily"]["last_update_result"] == "success"
+
+    clock.advance(timedelta(hours=8))
+    await coordinator.forecast_coordinator.async_refresh()
+    assert coordinator.data["dataset_status"]["daily"]["state"] == "stale"
+    assert coordinator.data["dataset_status"]["daily"]["last_update_result"] == "unchanged"
 
 
 async def test_air_snapshot_without_provider_time_expires_and_recovers(
     hass,
     monkeypatch,
 ) -> None:
-    """Only a usable Air v1 response starts a new 60-minute freshness window."""
+    """Only a usable Air v1 response starts a new 3-hour validity window."""
     qweather = FakeQWeatherClient()
     qweather.responses["air"]["indexes"][0].pop("pubTime")
     entities = _capture_platform_entities(hass)
@@ -724,7 +769,7 @@ async def test_air_snapshot_without_provider_time_expires_and_recovers(
     assert attrs["aqi_value"] == 42
     assert attrs["aqi_level"] == "1"
 
-    clock.advance(timedelta(minutes=59, seconds=59))
+    clock.advance(timedelta(hours=2, minutes=59, seconds=59))
     await coordinator.now_coordinator.async_refresh()
     assert aqi_sensor.extra_state_attributes["dataset_status"]["air"] == initial
     clock.advance(timedelta(seconds=1))
@@ -915,17 +960,32 @@ async def test_future_observation_preserves_last_snapshot_then_recovers(
     assert coordinator.data["dataset_status"]["now"]["state"] == "fresh"
 
 
-@pytest.mark.parametrize("category", ["daily", "hourly", "air"])
+@pytest.mark.parametrize(
+    ("category", "validity_window"),
+    [
+        ("now", timedelta(hours=2)),
+        ("daily", timedelta(hours=12)),
+        ("hourly", timedelta(hours=4)),
+        ("air", timedelta(hours=3)),
+        ("warning", timedelta(hours=1)),
+    ],
+)
 async def test_dataset_freshness_expires_with_provider_time(
     hass,
     monkeypatch,
     category: str,
+    validity_window: timedelta,
 ) -> None:
-    """A source timestamp near expiry becomes stale without a coordinator grace."""
+    """A source timestamp near its business validity limit becomes stale at expiry."""
     qweather = FakeQWeatherClient()
-    near_expiry = "2026-07-14T07:01+08:00"
+    initial_now = datetime(2026, 7, 14, tzinfo=timezone.utc)
+    near_expiry = (initial_now - validity_window + timedelta(minutes=10)).isoformat()
     if category == "air":
         qweather.responses[category]["indexes"][0]["pubTime"] = near_expiry
+    elif category == "now":
+        qweather.responses[category]["now"]["obsTime"] = near_expiry
+    elif category == "warning":
+        qweather.responses[category]["metadata"]["updateTime"] = near_expiry
     else:
         qweather.responses[category]["updateTime"] = near_expiry
     _patch_provider_clients(
@@ -936,8 +996,8 @@ async def test_dataset_freshness_expires_with_provider_time(
 
     assert await integration.async_setup_entry(hass, entry)
     coordinator = entry.runtime_data
-    initial_success = coordinator.data["dataset_status"][category]["last_success_time"]
-    clock = MutableClock(datetime.fromisoformat(initial_success))
+    assert coordinator.data["dataset_status"][category]["state"] == "fresh"
+    clock = MutableClock(initial_now)
     monkeypatch.setattr(coordinator, "_now", clock.now)
     clock.advance(timedelta(minutes=10))
 
@@ -1306,12 +1366,14 @@ async def test_unchanged_success_is_stale_not_a_request_failure(
     hass,
     monkeypatch,
 ) -> None:
-    """An unadvanced provider timestamp remains distinct from a failed request."""
+    """Unchanged warning snapshots stay fresh < 1h and fail closed once expired or regressed."""
     qweather = FakeQWeatherClient()
-    qweather.responses["warning"] = {
-        "metadata": {"updateTime": "2026-07-14T08:00+08:00"},
-        "alerts": [_warning("rain-1", expire_time="2026-07-14T12:00+08:00")],
-    }
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[_warning("rain-1", expire_time="2026-07-14T12:00+08:00")],
+        district_alerts=[],
+        update_time="2026-07-14T08:00+08:00",
+    )
     _patch_provider_clients(
         monkeypatch,
         ProviderClients(qweather=qweather),
@@ -1322,13 +1384,28 @@ async def test_unchanged_success_is_stale_not_a_request_failure(
     initial_success = coordinator.data["dataset_status"]["warning"]["last_success_time"]
     clock = MutableClock(datetime.fromisoformat(initial_success))
     monkeypatch.setattr(coordinator, "_now", clock.now)
+
     clock.advance(timedelta(minutes=30))
+    await coordinator.warning_coordinator.async_refresh()
+    assert coordinator.data["household_warning"]["state"] == "active"
+    assert coordinator.data["dataset_status"]["warning"]["last_update_result"] == "success"
+    assert coordinator.data["dataset_status"]["warning"]["state"] == "fresh"
 
-    await coordinator.async_refresh()
-
+    clock.advance(timedelta(minutes=30))
+    await coordinator.warning_coordinator.async_refresh()
     assert coordinator.data["household_warning"]["state"] == "stale"
     assert coordinator.data["dataset_status"]["warning"]["last_update_result"] == "unchanged"
     assert coordinator.data["dataset_status"]["warning"]["state"] == "stale"
+
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[_warning("rain-1", expire_time="2026-07-14T12:00+08:00")],
+        district_alerts=[],
+        update_time="2026-07-14T07:50+08:00",
+    )
+    await coordinator.warning_coordinator.async_refresh()
+    assert coordinator.data["household_warning"]["state"] == "stale"
+    assert coordinator.data["dataset_status"]["warning"]["last_update_result"] == "unchanged"
 
 
 async def test_successful_disappearance_records_the_hazard_change_time(
