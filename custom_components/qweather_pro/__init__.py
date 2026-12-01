@@ -45,6 +45,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: QWeatherConfigEntry) -> 
 
     # 存储 runtime_data 并加载平台
     entry.runtime_data = coordinator
+    entry.async_on_unload(coordinator.async_shutdown)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     # 注册选项更新监听器
@@ -59,4 +60,7 @@ async def async_reload_entry(hass: HomeAssistant, entry: QWeatherConfigEntry) ->
 async def async_unload_entry(hass: HomeAssistant, entry: QWeatherConfigEntry) -> bool:
     """卸载集成实例."""
     # 卸载所有平台 (sensor, weather)
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded and (coordinator := getattr(entry, "runtime_data", None)) is not None:
+        await coordinator.async_shutdown()
+    return unloaded

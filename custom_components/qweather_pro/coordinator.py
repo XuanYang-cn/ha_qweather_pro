@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from math import isfinite
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.storage import Store
@@ -55,6 +55,37 @@ SOURCE_FRESHNESS_WINDOWS = {
     # current-weather endpoint is polled every ten minutes.
     "now": timedelta(hours=1),
 }
+DATASET_GROUPS: dict[str, tuple[timedelta, tuple[str, ...]]] = {
+    "now": (DATASET_INTERVALS["now"], ("now",)),
+    "warning": (DATASET_INTERVALS["warning"], ("warning",)),
+    "forecast": (DATASET_INTERVALS["daily"], ("daily", "hourly", "air")),
+    "indices": (DATASET_INTERVALS["indices"], ("indices",)),
+}
+
+
+class _DatasetGroupCoordinator(DataUpdateCoordinator[None]):
+    """Independent Home Assistant scheduler for one QWeather cadence group."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        *,
+        group_name: str,
+        update_interval: timedelta,
+        refresh_callback: Callable[[], Awaitable[None]],
+    ) -> None:
+        self._refresh_callback = refresh_callback
+        super().__init__(
+            hass,
+            LOGGER,
+            config_entry=entry,
+            name=f"{DOMAIN}_{group_name}",
+            update_interval=update_interval,
+        )
+
+    async def _async_update_data(self) -> None:
+        await self._refresh_callback()
 
 class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """QWeather 数据异步调度中心."""
@@ -83,7 +114,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             LOGGER,
             config_entry=entry,
             name=DOMAIN,
-            update_interval=self._base_interval,
+            update_interval=None,
         )
         
         self._cache_data: dict[str, dict[str, Any] | None] = {
@@ -95,7 +126,6 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "warning": None,
         }
         self._last_success_times: dict[str, datetime] = {}
-        self._last_attempt_times: dict[str, datetime] = {}
         self._latest_provider_times: dict[str, datetime] = {}
         self._last_update_results: dict[str, str] = {
             dataset: "unavailable" for dataset in DATASET_INTERVALS
@@ -111,18 +141,66 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "uninitialized",
             None,
         )
+        self._initialized = False
+        self._snapshot_lock = asyncio.Lock()
+        self._group_unsubs: list[CALLBACK_TYPE] = []
+        self.dataset_coordinators: dict[str, _DatasetGroupCoordinator] = {
+            group_name: _DatasetGroupCoordinator(
+                hass,
+                entry,
+                group_name=group_name,
+                update_interval=interval,
+                refresh_callback=lambda group=group_name: self._async_refresh_group(
+                    group
+                ),
+            )
+            for group_name, (interval, _categories) in DATASET_GROUPS.items()
+        }
+        self.now_coordinator = self.dataset_coordinators["now"]
+        self.warning_coordinator = self.dataset_coordinators["warning"]
+        self.forecast_coordinator = self.dataset_coordinators["forecast"]
+        self.indices_coordinator = self.dataset_coordinators["indices"]
 
     def _now(self) -> datetime:
         """Return the refresh time through one controllable contract seam."""
         return dt_util.utcnow()
 
-    def _should_update(self, category: str, now: datetime) -> bool:
-        """Refresh a dataset as soon as its fixed next-refresh time is due."""
-        last_attempt = self._last_attempt_times.get(category)
-        return (
-            last_attempt is None
-            or now - last_attempt >= DATASET_INTERVALS[category]
-        )
+    @callback
+    def _start_group_schedulers(self) -> None:
+        if self._group_unsubs or self._shutdown_requested:
+            return
+        for group in self.dataset_coordinators.values():
+            self._group_unsubs.append(group.async_add_listener(lambda: None))
+
+    @callback
+    def _stop_group_schedulers(self) -> None:
+        while self._group_unsubs:
+            self._group_unsubs.pop()()
+
+    @callback
+    def async_add_listener(
+        self, update_callback: CALLBACK_TYPE, context: Any = None
+    ) -> Callable[[], None]:
+        """Start independent group schedulers while at least one entity listens."""
+        start_schedulers = not self._listeners
+        unsub = super().async_add_listener(update_callback, context)
+        if start_schedulers and self._listeners:
+            self._start_group_schedulers()
+
+        @callback
+        def _remove_listener() -> None:
+            unsub()
+            if not self._listeners:
+                self._stop_group_schedulers()
+
+        return _remove_listener
+
+    async def async_shutdown(self) -> None:
+        """Stop all independent group schedulers and shut down."""
+        self._stop_group_schedulers()
+        for group in self.dataset_coordinators.values():
+            await group.async_shutdown()
+        await super().async_shutdown()
 
     @staticmethod
     def _response_succeeded(category: str, response: object) -> bool:
@@ -457,7 +535,6 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> None:
         """Refresh city and district alerts as one explicitly scoped provider batch."""
         assert self.warning_jurisdiction is not None
-        self._last_attempt_times["warning"] = refresh_time
         try:
             city_lookup = await self.api.city_lookup(
                 self.warning_jurisdiction.city_id,
@@ -476,12 +553,14 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
             )
         except QuantizedLocationMismatch:
-            self._last_update_results["warning"] = "contract_error"
-            self._set_household_warning_failure("contract_error", refresh_time)
+            async with self._snapshot_lock:
+                self._last_update_results["warning"] = "contract_error"
+                self._set_household_warning_failure("contract_error", refresh_time)
             return
         except Exception as error:
-            self._last_update_results["warning"] = "failed"
-            self._set_household_warning_failure("failed", refresh_time)
+            async with self._snapshot_lock:
+                self._last_update_results["warning"] = "failed"
+                self._set_household_warning_failure("failed", refresh_time)
             LOGGER.debug(
                 "QWeather local warning refresh failed (%s)", type(error).__name__
             )
@@ -491,32 +570,33 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._response_succeeded("warning", response)
             for response in (city_response, district_response)
         ):
-            self._last_update_results["warning"] = "failed"
-            self._set_household_warning_failure("failed", refresh_time)
+            async with self._snapshot_lock:
+                self._last_update_results["warning"] = "failed"
+                self._set_household_warning_failure("failed", refresh_time)
             return
-        try:
-            self._store_household_warning_responses(
-                city_response,
-                district_response,
-                refresh_time,
-            )
-            if self._last_update_results["warning"] == "success":
-                await self._refresh_household_warning_contract(
+        async with self._snapshot_lock:
+            try:
+                self._store_household_warning_responses(
                     city_response,
                     district_response,
                     refresh_time,
                 )
-            elif self._last_update_results["warning"] in {"unchanged", "stale"}:
-                self._set_household_warning_failure("stale", refresh_time)
-            else:
-                self._set_household_warning_failure("failed", refresh_time)
-        except WarningContractError:
-            self._last_update_results["warning"] = "contract_error"
-            self._set_household_warning_failure("contract_error", refresh_time)
+                if self._last_update_results["warning"] == "success":
+                    await self._refresh_household_warning_contract(
+                        city_response,
+                        district_response,
+                        refresh_time,
+                    )
+                elif self._last_update_results["warning"] in {"unchanged", "stale"}:
+                    self._set_household_warning_failure("stale", refresh_time)
+                else:
+                    self._set_household_warning_failure("failed", refresh_time)
+            except WarningContractError:
+                self._last_update_results["warning"] = "contract_error"
+                self._set_household_warning_failure("contract_error", refresh_time)
 
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Refresh independent provider datasets without hiding failed snapshots."""
-
+    async def _async_ensure_location_verified(self) -> tuple[str, str]:
+        """Verify the configured QWeather location once and return (lon, lat)."""
         if not self._location_verified:
             try:
                 location_response = await self.api.city_lookup(
@@ -533,100 +613,114 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ) from err
             self._location_verified = True
 
+        try:
+            lon, lat = (c.strip() for c in self.location.split(","))
+        except ValueError as error:
+            raise UpdateFailed("Invalid configured location format") from error
+        return lon, lat
+
+    def _store_category_response(
+        self, category: str, response: object, refresh_time: datetime
+    ) -> None:
+        """Validate and store a single non-warning QWeather endpoint response."""
+        if not self._response_succeeded(category, response):
+            self._last_update_results[category] = "failed"
+            LOGGER.debug(
+                "QWeather endpoint %s refresh failed (%s)",
+                category,
+                self._response_failure_type(response),
+            )
+            return
+
+        provider_time = self._provider_time_from_response(category, response)
+        provider_timestamp = self._parse_provider_time(provider_time)
+        previous_provider_timestamp = self._latest_provider_times.get(category)
+        if category == "air" and provider_time is None:
+            self._cache_data[category] = dict(response)
+            self._last_success_times[category] = refresh_time
+            self._last_update_results[category] = "success"
+        elif category == "air" and provider_timestamp is None:
+            self._last_update_results[category] = "failed"
+        elif category in STATUS_DATASETS and provider_timestamp is None:
+            if previous_provider_timestamp is None:
+                self._cache_data[category] = dict(response)
+                self._last_update_results[category] = "unavailable"
+            else:
+                self._last_update_results[category] = "unchanged"
+        elif (
+            category == "now"
+            and previous_provider_timestamp == provider_timestamp
+            and self._timestamp_is_current(
+                category, provider_timestamp, refresh_time
+            )
+        ):
+            self._cache_data[category] = dict(response)
+            self._last_success_times[category] = refresh_time
+            self._last_update_results[category] = "success"
+        elif (
+            category in STATUS_DATASETS
+            and previous_provider_timestamp is not None
+            and provider_timestamp <= previous_provider_timestamp
+        ):
+            self._last_update_results[category] = "unchanged"
+        elif category in STATUS_DATASETS and not self._timestamp_is_current(
+            category,
+            provider_timestamp,
+            refresh_time,
+        ):
+            if self._cache_data[category] is None:
+                self._cache_data[category] = dict(response)
+            self._last_update_results[category] = "stale"
+        else:
+            self._cache_data[category] = dict(response)
+            self._last_success_times[category] = refresh_time
+            self._last_update_results[category] = "success"
+            if provider_timestamp is not None:
+                self._latest_provider_times[category] = provider_timestamp
+
+    async def _async_fetch_categories(
+        self,
+        categories: tuple[str, ...],
+        refresh_time: datetime,
+        lat: str,
+        lon: str,
+    ) -> None:
+        """Fetch the requested categories concurrently and commit their results."""
         ha_lang = self.hass.config.language
         qweather_lang = LANGUAGE_MAP.get(ha_lang, "en")
         restricted_lang = "zh" if ha_lang.startswith("zh") else "en"
-        refresh_time = self._now()
-        await self._async_prune_warning_history(refresh_time)
-        now_dt = dt_util.as_local(refresh_time)
-
-        # 预处理坐标参数
-        try:
-            lon, lat = [c.strip() for c in self.location.split(',')]
-        except ValueError as error:
-            raise UpdateFailed("Invalid configured location format") from error
 
         tasks: dict[str, Any] = {}
-        if self._should_update("now", refresh_time):
+        if "now" in categories:
             tasks["now"] = self.api.get_weather_now(lat, lon, qweather_lang)
-        if self._should_update("daily", refresh_time):
+        if "daily" in categories:
             tasks["daily"] = self.api.get_forecast(lat, lon, "7d", qweather_lang)
-        if self._should_update("hourly", refresh_time):
+        if "hourly" in categories:
             tasks["hourly"] = self.api.get_hourly(lat, lon, "24h", qweather_lang)
-        refresh_household_warnings = False
-        if self.warning_jurisdiction is None:
-            self._last_update_results["warning"] = "uninitialized"
-            self._set_household_warning_failure("uninitialized", refresh_time)
-        elif self._should_update("warning", refresh_time):
-            refresh_household_warnings = True
-        if self._should_update("air", refresh_time):
+        if "air" in categories:
             tasks["air"] = self.api.get_air_v1(lat, lon, qweather_lang)
-        if self._should_update("indices", refresh_time):
+        if "indices" in categories:
             tasks["indices"] = self.api.get_indices(lat, lon, restricted_lang)
 
-        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-        for category, response in zip(tasks, results, strict=True):
-            self._last_attempt_times[category] = refresh_time
-            if self._response_succeeded(category, response):
-                provider_time = self._provider_time_from_response(category, response)
-                provider_timestamp = self._parse_provider_time(provider_time)
-                previous_provider_timestamp = self._latest_provider_times.get(category)
-                if category == "air" and provider_time is None:
-                    self._cache_data[category] = dict(response)
-                    self._last_success_times[category] = refresh_time
-                    self._last_update_results[category] = "success"
-                elif category == "air" and provider_timestamp is None:
-                    self._last_update_results[category] = "failed"
-                elif category in STATUS_DATASETS and provider_timestamp is None:
-                    if previous_provider_timestamp is None:
-                        self._cache_data[category] = dict(response)
-                        self._last_update_results[category] = "unavailable"
-                    else:
-                        self._last_update_results[category] = "unchanged"
-                elif (
-                    category == "now"
-                    and previous_provider_timestamp == provider_timestamp
-                    and self._timestamp_is_current(
-                        category, provider_timestamp, refresh_time
-                    )
-                ):
-                    self._cache_data[category] = dict(response)
-                    self._last_success_times[category] = refresh_time
-                    self._last_update_results[category] = "success"
-                elif (
-                    category in STATUS_DATASETS
-                    and previous_provider_timestamp is not None
-                    and provider_timestamp <= previous_provider_timestamp
-                ):
-                    self._last_update_results[category] = "unchanged"
-                elif category in STATUS_DATASETS and not self._timestamp_is_current(
-                    category,
-                    provider_timestamp,
-                    refresh_time,
-                ):
-                    if self._cache_data[category] is None:
-                        self._cache_data[category] = dict(response)
-                    self._last_update_results[category] = "stale"
-                else:
-                    self._cache_data[category] = dict(response)
-                    self._last_success_times[category] = refresh_time
-                    self._last_update_results[category] = "success"
-                    if provider_timestamp is not None:
-                        self._latest_provider_times[category] = provider_timestamp
+        if tasks:
+            results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+            async with self._snapshot_lock:
+                for category, response in zip(tasks, results, strict=True):
+                    self._store_category_response(category, response, refresh_time)
+
+        if "warning" in categories:
+            if self.warning_jurisdiction is None:
+                async with self._snapshot_lock:
+                    self._last_update_results["warning"] = "uninitialized"
+                    self._set_household_warning_failure("uninitialized", refresh_time)
             else:
-                self._last_update_results[category] = "failed"
-                LOGGER.debug(
-                    "QWeather endpoint %s refresh failed (%s)",
-                    category,
-                    self._response_failure_type(response),
+                await self._async_refresh_household_warnings(
+                    qweather_lang, refresh_time
                 )
 
-        if refresh_household_warnings:
-            await self._async_refresh_household_warnings(qweather_lang, refresh_time)
-
-        if not any(self._cache_data[category] is not None for category in CORE_DATASETS):
-            raise UpdateFailed("No core QWeather data snapshots are available")
-
+    def _build_snapshot(self, refresh_time: datetime) -> dict[str, Any]:
+        """Build the immutable entity snapshot from cached provider datasets."""
+        now_dt = dt_util.as_local(refresh_time)
         c = self._cache_data
         now_raw = (c.get("now") or {}).get("now", {})
         daily_list = (c.get("daily") or {}).get("daily", [])
@@ -715,6 +809,36 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "dataset_status": dataset_status,
             "update_time": self._provider_time("now"),
         }
+
+    async def _async_refresh_group(self, group_name: str) -> None:
+        """Refresh one cadence group independently and publish an updated snapshot."""
+        lon, lat = await self._async_ensure_location_verified()
+        refresh_time = self._now()
+        _, categories = DATASET_GROUPS[group_name]
+        await self._async_fetch_categories(categories, refresh_time, lat, lon)
+        async with self._snapshot_lock:
+            await self._async_prune_warning_history(refresh_time)
+            if not any(self._cache_data[c] is not None for c in CORE_DATASETS):
+                raise UpdateFailed("No core QWeather data snapshots are available")
+            snapshot = self._build_snapshot(refresh_time)
+        self.async_set_updated_data(snapshot)
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Refresh all provider datasets cleanly for initial or manual updates."""
+        lon, lat = await self._async_ensure_location_verified()
+        refresh_time = self._now()
+        await self._async_fetch_categories(
+            ("now", "daily", "hourly", "air", "indices", "warning"),
+            refresh_time,
+            lat,
+            lon,
+        )
+        async with self._snapshot_lock:
+            await self._async_prune_warning_history(refresh_time)
+            if not any(self._cache_data[c] is not None for c in CORE_DATASETS):
+                raise UpdateFailed("No core QWeather data snapshots are available")
+            self._initialized = True
+            return self._build_snapshot(refresh_time)
 
     def _generate_smart_abstract(self, c: dict, now_dt: datetime) -> dict[str, Any]:
         """全天候智能语义引擎 - 国际化逻辑版"""

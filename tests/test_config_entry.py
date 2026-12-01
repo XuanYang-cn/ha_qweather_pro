@@ -597,7 +597,7 @@ async def test_weather_datasets_keep_independent_stale_and_recovery_states(
     monkeypatch.setattr(coordinator, "_now", clock.now)
     qweather.responses["now"] = asyncio.TimeoutError()
     clock.advance(timedelta(minutes=10))
-    await coordinator.async_refresh()
+    await coordinator.now_coordinator.async_refresh()
 
     stale_now = coordinator.data["dataset_status"]["now"]
     assert stale_now == {
@@ -625,7 +625,7 @@ async def test_weather_datasets_keep_independent_stale_and_recovery_states(
         },
     }
     clock.advance(timedelta(minutes=10))
-    await coordinator.async_refresh()
+    await coordinator.now_coordinator.async_refresh()
 
     recovered_now = coordinator.data["dataset_status"]["now"]
     assert recovered_now["state"] == "fresh"
@@ -725,7 +725,7 @@ async def test_air_snapshot_without_provider_time_expires_and_recovers(
     assert attrs["aqi_level"] == "1"
 
     clock.advance(timedelta(minutes=59, seconds=59))
-    await coordinator.async_refresh()
+    await coordinator.now_coordinator.async_refresh()
     assert aqi_sensor.extra_state_attributes["dataset_status"]["air"] == initial
     clock.advance(timedelta(seconds=1))
     assert coordinator._dataset_statuses(clock.now())["air"] == {
@@ -733,7 +733,7 @@ async def test_air_snapshot_without_provider_time_expires_and_recovers(
     }
 
     qweather.responses["air"]["indexes"] = []
-    await coordinator.async_refresh()
+    await coordinator.forecast_coordinator.async_refresh()
     attrs = aqi_sensor.extra_state_attributes
     assert attrs["dataset_status"]["air"] == {
         **initial, "state": "stale", "last_update_result": "failed",
@@ -743,7 +743,7 @@ async def test_air_snapshot_without_provider_time_expires_and_recovers(
 
     clock.advance(timedelta(hours=1))
     qweather.responses["air"]["indexes"] = [{"aqi": 72.5, "level": "2", "category": "良"}]
-    await coordinator.async_refresh()
+    await coordinator.forecast_coordinator.async_refresh()
     attrs = aqi_sensor.extra_state_attributes
     assert attrs["dataset_status"]["air"] == {
         **initial, "last_success_time": clock.now().isoformat(),
@@ -946,11 +946,11 @@ async def test_dataset_freshness_expires_with_provider_time(
     assert coordinator.data["dataset_status"][category]["state"] == "stale"
 
 
-async def test_current_weather_is_not_requested_before_its_10_minute_due_time(
+async def test_independent_group_schedulers_bind_lifecycle_and_ignore_jitter(
     hass,
     monkeypatch,
 ) -> None:
-    """An early manual coordinator refresh does not increase provider calls."""
+    """Group schedulers track listener lifecycle and do not skip sub-second early ticks."""
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
@@ -960,14 +960,37 @@ async def test_current_weather_is_not_requested_before_its_10_minute_due_time(
 
     assert await integration.async_setup_entry(hass, entry)
     coordinator = entry.runtime_data
-    initial_success = coordinator.data["dataset_status"]["now"]["last_success_time"]
-    clock = MutableClock(datetime.fromisoformat(initial_success))
+    assert coordinator.update_interval is None
+    assert coordinator.now_coordinator.update_interval == timedelta(minutes=10)
+    assert coordinator.warning_coordinator.update_interval == timedelta(minutes=30)
+    assert coordinator.forecast_coordinator.update_interval == timedelta(minutes=60)
+    assert coordinator.indices_coordinator.update_interval == timedelta(minutes=180)
+
+    unsub = coordinator.async_add_listener(lambda: None)
+    assert all(
+        group._unsub_refresh is not None
+        for group in coordinator.dataset_coordinators.values()
+    )
+    unsub()
+    assert all(
+        group._unsub_refresh is None
+        for group in coordinator.dataset_coordinators.values()
+    )
+
+    clock = MutableClock(datetime.fromisoformat(coordinator.data["dataset_status"]["daily"]["last_success_time"]))
     monkeypatch.setattr(coordinator, "_now", clock.now)
-    clock.advance(timedelta(minutes=5))
-
-    await coordinator.async_refresh()
-
+    clock.advance(timedelta(minutes=59, seconds=59))
+    await coordinator.forecast_coordinator.async_refresh()
+    assert qweather.forecast_calls == ["7d", "7d"]
+    assert qweather.hourly_calls == ["24h", "24h"]
     assert qweather.calls.count("now") == 1
+
+    unsub = coordinator.async_add_listener(lambda: None)
+    assert await integration.async_unload_entry(hass, entry)
+    assert all(
+        group._unsub_refresh is None
+        for group in coordinator.dataset_coordinators.values()
+    )
 
 
 async def test_local_warning_contract_preserves_all_active_warning_fields(
@@ -1371,7 +1394,7 @@ async def test_refresh_schedule_uses_fixed_10_and_60_minute_contract(
     hass,
     monkeypatch,
 ) -> None:
-    """The public refresh path requests 24 hours and 7 days on the fixed cadence."""
+    """The 10-minute now group and 60-minute forecast group run independently."""
     qweather = FakeQWeatherClient()
     clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
@@ -1382,17 +1405,21 @@ async def test_refresh_schedule_uses_fixed_10_and_60_minute_contract(
     initial_now_success = coordinator.data["dataset_status"]["now"]["last_success_time"]
     clock = MutableClock(datetime.fromisoformat(initial_now_success))
     monkeypatch.setattr(coordinator, "_now", clock.now)
-    assert coordinator.update_interval == timedelta(minutes=10)
+    assert coordinator.update_interval is None
+    assert coordinator.now_coordinator.update_interval == timedelta(minutes=10)
+    assert coordinator.forecast_coordinator.update_interval == timedelta(minutes=60)
     assert qweather.forecast_calls == ["7d"]
     assert qweather.hourly_calls == ["24h"]
 
     clock.advance(timedelta(minutes=10))
-    await coordinator.async_refresh()
+    await coordinator.now_coordinator.async_refresh()
+    assert qweather.calls.count("now") == 2
     assert qweather.forecast_calls == ["7d"]
     assert qweather.hourly_calls == ["24h"]
 
     clock.advance(timedelta(minutes=50))
-    await coordinator.async_refresh()
+    await coordinator.forecast_coordinator.async_refresh()
+    assert qweather.calls.count("now") == 2
     assert qweather.forecast_calls == ["7d", "7d"]
     assert qweather.hourly_calls == ["24h", "24h"]
 
@@ -1401,7 +1428,7 @@ async def test_warning_refreshes_on_its_own_30_minute_cadence(
     hass,
     monkeypatch,
 ) -> None:
-    """Warning requests are independent from the 10- and 60-minute endpoints."""
+    """Warning requests run in their own 30-minute coordinator group."""
     qweather = FakeQWeatherClient()
     _patch_provider_clients(
         monkeypatch,
@@ -1410,17 +1437,18 @@ async def test_warning_refreshes_on_its_own_30_minute_cadence(
     entry = _config_entry()
     assert await integration.async_setup_entry(hass, entry)
     coordinator = entry.runtime_data
+    assert coordinator.warning_coordinator.update_interval == timedelta(minutes=30)
     initial_success = coordinator.data["dataset_status"]["now"]["last_success_time"]
     clock = MutableClock(datetime.fromisoformat(initial_success))
     monkeypatch.setattr(coordinator, "_now", clock.now)
 
     clock.advance(timedelta(minutes=10))
-    await coordinator.async_refresh()
+    await coordinator.now_coordinator.async_refresh()
     assert qweather.calls.count("warning") == 2
     assert qweather.forecast_calls == ["7d"]
 
     clock.advance(timedelta(minutes=20))
-    await coordinator.async_refresh()
+    await coordinator.warning_coordinator.async_refresh()
     assert qweather.calls.count("warning") == 4
     assert qweather.forecast_calls == ["7d"]
 
@@ -1429,7 +1457,7 @@ async def test_failed_60_minute_dataset_waits_for_its_next_scheduled_attempt(
     hass,
     monkeypatch,
 ) -> None:
-    """A failed daily refresh remains stale without a 10-minute retry loop."""
+    """A 10-minute current-weather tick does not retry a failed 60-minute forecast."""
     qweather = FakeQWeatherClient()
     clients = ProviderClients(qweather=qweather)
     _patch_provider_clients(monkeypatch, clients)
@@ -1443,12 +1471,12 @@ async def test_failed_60_minute_dataset_waits_for_its_next_scheduled_attempt(
     qweather.responses["daily"] = {"code": "429"}
 
     clock.advance(timedelta(minutes=60))
-    await coordinator.async_refresh()
+    await coordinator.forecast_coordinator.async_refresh()
     assert qweather.forecast_calls == ["7d", "7d"]
     assert coordinator.data["dataset_status"]["daily"]["state"] == "stale"
 
     clock.advance(timedelta(minutes=10))
-    await coordinator.async_refresh()
+    await coordinator.now_coordinator.async_refresh()
     assert qweather.forecast_calls == ["7d", "7d"]
     assert coordinator.data["dataset_status"]["daily"]["state"] == "stale"
 
@@ -1632,7 +1660,8 @@ async def test_one_endpoint_failure_does_not_mask_other_dataset_states(
     _advance_provider_timestamps(qweather, excluded=category)
     clock.advance(elapsed)
 
-    await coordinator.async_refresh()
+    target = coordinator.now_coordinator if category == "now" else coordinator
+    await target.async_refresh()
 
     statuses = coordinator.data["dataset_status"]
     assert statuses[category]["state"] == "stale"
