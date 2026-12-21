@@ -231,6 +231,15 @@
           "issued": {
             "name": "预警发布时间"
           },
+          "effective_time": {
+            "name": "预警生效时间"
+          },
+          "expire_time": {
+            "name": "预警过期时间"
+          },
+          "status": {
+            "name": "预警状态"
+          },
           "type_code": {
             "name": "预警类型代码"
           },
@@ -270,6 +279,12 @@
           },
           "instruction": {
             "name": "预警处置建议"
+          },
+          "warnings": {
+            "name": "全部生效预警"
+          },
+          "warning_count": {
+            "name": "生效预警数量"
           }
         }
       },

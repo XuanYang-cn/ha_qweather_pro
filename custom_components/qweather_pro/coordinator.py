@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -397,21 +398,8 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         indices_list = c.get("indices", {}).get("daily", [])
         minutely_raw = c.get("minutely", {})
 
-        # 预警深度解析（输出字段顺序对齐 warning-alert 文档）
-        parsed_warnings = []
-        for a in warning_raw:
-            parsed_warnings.append({
-                "id": a.get("id"),
-                "sender": a.get("senderName"),
-                "issued": a.get("issuedTime"),
-                "type_code": a.get("eventType", {}).get("code"),
-                "type_name": a.get("eventType", {}).get("name"),
-                "level": a.get("severity"),
-                "color": a.get("color", {}).get("code"),
-                "title": a.get("headline"),
-                "text": a.get("description"),
-                "instruction": a.get("instruction"),
-            })
+        # 预警深度解析与非活跃记录过滤（输出字段顺序对齐 warning-alert 文档）
+        parsed_warnings = self._parse_warnings(warning_raw, now_dt)
 
         # 针对 V1 空气质量的深度解析逻辑
         parsed_air = {}
@@ -729,3 +717,111 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             configuration_url="https://console.qweather.com",
             entry_type=DeviceEntryType.SERVICE,
         )
+
+    # 非活跃预警状态集合与保守解除标题特征
+    _INACTIVE_WARNING_STATUSES: frozenset[str] = frozenset({
+        "cancel",
+        "canceled",
+        "cancelled",
+        "clear",
+        "cleared",
+        "revoke",
+        "revoked",
+        "terminate",
+        "terminated",
+        "expire",
+        "expired",
+        "ended",
+        "resolved",
+        "inactive",
+    })
+    _CLEAR_HEADLINE_RE = re.compile(
+        r"(?:解除|撤销|\b(?:cancel(?:led|ed)?|revoked|terminated|all[- ]clear)\b)",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _extract_alert_state_tokens(value: Any) -> set[str]:
+        """提取预警 status/warningStatus/messageType 的归一化状态码（兼容字符串与 V1 字典）."""
+        tokens: set[str] = set()
+        if isinstance(value, str):
+            stripped = value.strip().lower()
+            if stripped:
+                tokens.add(stripped)
+        elif isinstance(value, dict):
+            for key in ("code", "name", "type", "status"):
+                sub = value.get(key)
+                if isinstance(sub, str) and sub.strip():
+                    tokens.add(sub.strip().lower())
+        return tokens
+
+    @staticmethod
+    def _normalize_alert_status(status_raw: Any, warning_status_raw: Any) -> str | None:
+        """提取对外展示的预警状态字符串（兼容字符串或 V1 {code, name} 字典）."""
+        for candidate in (status_raw, warning_status_raw):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+            if isinstance(candidate, dict):
+                val = candidate.get("code") or candidate.get("name")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return None
+
+    @staticmethod
+    def _is_warning_expired(expire_raw: Any, now_dt: datetime) -> bool:
+        """判断预警 expireTime 是否早于或等于当前时刻；缺失或无法解析时保守视为未过期."""
+        if not isinstance(expire_raw, str) or not expire_raw.strip():
+            return False
+        try:
+            parsed = dt_util.parse_datetime(expire_raw.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return False
+        if parsed is None:
+            return False
+        if parsed.tzinfo is None:
+            if now_dt.tzinfo is not None:
+                parsed = parsed.replace(tzinfo=now_dt.tzinfo)
+            return parsed <= now_dt
+        ref_dt = now_dt if now_dt.tzinfo is not None else now_dt.replace(tzinfo=dt_util.UTC)
+        return dt_util.as_utc(parsed) <= dt_util.as_utc(ref_dt)
+
+    def _parse_warnings(self, warning_raw: list[Any], now_dt: datetime) -> list[dict[str, Any]]:
+        """解析 V1 气象预警并过滤已取消、已解除或已过期的非活跃记录."""
+        parsed_warnings: list[dict[str, Any]] = []
+        for a in warning_raw:
+            if not isinstance(a, dict):
+                continue
+            status_raw = a.get("status")
+            warning_status_raw = a.get("warningStatus")
+            msg_type_raw = a.get("messageType")
+            lifecycle_tokens = (
+                self._extract_alert_state_tokens(status_raw)
+                | self._extract_alert_state_tokens(warning_status_raw)
+                | self._extract_alert_state_tokens(msg_type_raw)
+            )
+            if lifecycle_tokens & self._INACTIVE_WARNING_STATUSES:
+                continue
+            if self._is_warning_expired(a.get("expireTime"), now_dt):
+                continue
+            headline = a.get("headline")
+            if isinstance(headline, str) and self._CLEAR_HEADLINE_RE.search(headline):
+                continue
+
+            event_type = a.get("eventType") or {}
+            color = a.get("color") or {}
+            parsed_warnings.append({
+                "id": a.get("id"),
+                "sender": a.get("senderName"),
+                "issued": a.get("issuedTime"),
+                "effective_time": a.get("effectiveTime"),
+                "expire_time": a.get("expireTime"),
+                "status": self._normalize_alert_status(status_raw, warning_status_raw),
+                "type_code": event_type.get("code") if isinstance(event_type, dict) else None,
+                "type_name": event_type.get("name") if isinstance(event_type, dict) else None,
+                "level": a.get("severity"),
+                "color": color.get("code") if isinstance(color, dict) else None,
+                "title": headline,
+                "text": a.get("description"),
+                "instruction": a.get("instruction"),
+            })
+        return parsed_warnings

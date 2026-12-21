@@ -26,6 +26,17 @@ class QWeatherSensorEntityDescription(SensorEntityDescription):
     attr_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
+def _warning_attributes(data: dict[str, Any]) -> dict[str, Any]:
+    """气象预警传感器的附加属性：兼容首条预警字段并暴露全部生效预警列表."""
+    warnings = data.get("warning") or []
+    attrs: dict[str, Any] = {}
+    if warnings and isinstance(warnings[0], dict):
+        attrs.update(warnings[0])
+    attrs["warnings"] = list(warnings)
+    attrs["warning_count"] = len(warnings)
+    return attrs
+
+
 def _current_temp_attributes(data: dict[str, Any]) -> dict[str, Any]:
     """当前温度传感器的附加属性：今日范围 / 最高 / 最低 / 体感 / 露点."""
     now = data.get("now") or {}
@@ -111,10 +122,12 @@ SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
         key="warning_info",
         translation_key="warning_info",
         icon="mdi:alert-decagram",
-        value_fn=lambda data: data.get("warning", [{}])[0].get("title", "without_warning") if data.get("warning") else "without_warning",
-        attr_fn=lambda data: (
-            data.get("warning")[0] if data.get("warning") and len(data.get("warning")) > 0 else {}
+        value_fn=lambda data: (
+            data["warning"][0].get("title") or "without_warning"
+            if data.get("warning")
+            else "without_warning"
         ),
+        attr_fn=_warning_attributes,
     ),
     QWeatherSensorEntityDescription(
         key="precipitation_summary",

@@ -231,6 +231,15 @@
           "issued": {
             "name": "Issued"
           },
+          "effective_time": {
+            "name": "Effective Time"
+          },
+          "expire_time": {
+            "name": "Expire Time"
+          },
+          "status": {
+            "name": "Status"
+          },
           "type_code": {
             "name": "Type Code"
           },
@@ -270,6 +279,12 @@
           },
           "instruction": {
             "name": "Instruction"
+          },
+          "warnings": {
+            "name": "Active Warnings"
+          },
+          "warning_count": {
+            "name": "Active Warning Count"
           }
         }
       },
