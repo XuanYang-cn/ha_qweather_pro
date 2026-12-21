@@ -1966,3 +1966,53 @@ async def test_aqi_values_preserve_provider_thresholds(
     assert data["primary"] == "PM2.5"
     assert data["health_effect"] == "synthetic effect"
     assert data["health_advice"] == "synthetic advice"
+
+
+async def test_warning_malformed_http_success_and_transport_failure_emit_diagnostics(
+    hass,
+    monkeypatch,
+    caplog,
+) -> None:
+    """Malformed HTTP-200 warning envelopes become contract_error with sanitized logs."""
+    qweather = FakeQWeatherClient()
+    clients = ProviderClients(qweather=qweather)
+    _patch_provider_clients(monkeypatch, clients)
+    entry = _config_entry()
+
+    assert await integration.async_setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    initial_success = coordinator.data["dataset_status"]["warning"]["last_success_time"]
+    clock = MutableClock(datetime.fromisoformat(initial_success))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+
+    # HTTP-200 envelope with missing/non-list alerts -> contract_error + invalid_alert_list
+    qweather.warning_responses = {
+        ("30.00", "120.00"): {"code": "200", "metadata": {}, "alerts": "not-a-list"},
+        ("30.10", "120.10"): {"code": "200", "metadata": {}, "alerts": []},
+    }
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        clock.advance(timedelta(minutes=30))
+        await coordinator.warning_coordinator.async_refresh()
+
+    contract = coordinator.data["household_warning"]
+    assert contract["state"] == "contract_error"
+    assert contract["error_code"] == "invalid_alert_list"
+    assert coordinator.data["dataset_status"]["warning"]["last_success_time"] == initial_success
+    assert "invalid_alert_list" in caplog.text
+
+    # HTTP non-200 provider error -> failed + sanitized warning log + error_code
+    qweather.warning_responses = {
+        ("30.00", "120.00"): {"code": "503"},
+        ("30.10", "120.10"): {"code": "200", "metadata": {}, "alerts": []},
+    }
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        clock.advance(timedelta(minutes=30))
+        await coordinator.warning_coordinator.async_refresh()
+
+    contract = coordinator.data["household_warning"]
+    assert contract["state"] == "failed"
+    assert contract["error_code"] == "provider_error"
+    assert "response-503" in caplog.text
+    assert coordinator.data["dataset_status"]["warning"]["last_success_time"] == initial_success

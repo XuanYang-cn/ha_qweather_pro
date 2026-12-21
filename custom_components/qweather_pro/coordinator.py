@@ -552,12 +552,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._set_household_warning_failure("uninitialized", now)
             return False
         city_alerts = alerts_for_configured_source(
-            city_response["alerts"],
+            city_response.get("alerts"),
             self.warning_jurisdiction,
             "city",
         )
         district_alerts = alerts_for_configured_source(
-            district_response["alerts"],
+            district_response.get("alerts"),
             self.warning_jurisdiction,
             "district",
         )
@@ -602,22 +602,51 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as error:
             async with self._snapshot_lock:
                 self._last_update_results["warning"] = "failed"
-                self._set_household_warning_failure("failed", refresh_time)
-            LOGGER.debug(
+                self._set_household_warning_failure(
+                    "failed",
+                    refresh_time,
+                    error_code="refresh_failed",
+                )
+            LOGGER.warning(
                 "QWeather local warning refresh failed (%s)", type(error).__name__
             )
             return
 
         if not all(
-            self._response_succeeded("warning", response)
+            isinstance(response, Mapping)
+            and (response.get("code") == "200" or "metadata" in response)
             for response in (city_response, district_response)
         ):
+            failure_types = ",".join(
+                self._response_failure_type(response)
+                for response in (city_response, district_response)
+                if not (
+                    isinstance(response, Mapping)
+                    and (response.get("code") == "200" or "metadata" in response)
+                )
+            )
             async with self._snapshot_lock:
                 self._last_update_results["warning"] = "failed"
-                self._set_household_warning_failure("failed", refresh_time)
+                self._set_household_warning_failure(
+                    "failed",
+                    refresh_time,
+                    error_code="provider_error",
+                )
+            LOGGER.warning(
+                "QWeather local warning request failed (%s)",
+                failure_types or "invalid_response",
+            )
             return
         async with self._snapshot_lock:
             try:
+                if not (
+                    isinstance(city_response.get("alerts"), list)
+                    and isinstance(district_response.get("alerts"), list)
+                ):
+                    raise WarningContractError(
+                        "Warning provider response has no alert list",
+                        error_code="invalid_alert_list",
+                    )
                 outcome, provider_time, provider_timestamp = (
                     self._validate_household_warning_batch(
                         city_response,

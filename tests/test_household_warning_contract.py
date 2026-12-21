@@ -321,6 +321,37 @@ def test_top_level_alert_id_is_never_treated_as_a_foreign_location_id() -> None:
     ]
 
 
+def test_foreign_structured_location_name_or_id_is_excluded_not_accepted_as_untagged() -> None:
+    foreign_nested_name = _warning(warning_id="alert-serial-111111")
+    foreign_nested_name.pop("administrativeLevel")
+    foreign_nested_name["location"] = {"name": "OtherDistrict"}
+
+    foreign_nested_name_with_city = _warning(warning_id="alert-serial-222222")
+    foreign_nested_name_with_city.pop("administrativeLevel")
+    foreign_nested_name_with_city["location"] = {
+        "name": "OtherDistrict",
+        "adm2": JURISDICTION.city_name,
+    }
+
+    foreign_id_without_name = _warning(warning_id="alert-serial-333333")
+    foreign_id_without_name.pop("administrativeLevel")
+    foreign_id_without_name["location"] = {
+        "id": "999999999",
+        "cityId": JURISDICTION.city_id,
+    }
+
+    assert alerts_for_configured_source(
+        [foreign_nested_name, foreign_nested_name_with_city, foreign_id_without_name],
+        JURISDICTION,
+        "district",
+    ) == []
+    assert alerts_for_configured_source(
+        [foreign_nested_name, foreign_nested_name_with_city, foreign_id_without_name],
+        JURISDICTION,
+        "city",
+    ) == []
+
+
 def test_source_boundary_rejects_bare_or_conflicting_jurisdictions() -> None:
     bare_scope = _warning()
     bare_scope.pop("location")

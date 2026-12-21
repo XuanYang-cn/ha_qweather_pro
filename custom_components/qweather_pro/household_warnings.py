@@ -389,14 +389,15 @@ def _identified_scope(
         return "district"
     if _same_place(location_id, jurisdiction.city_id):
         return "city"
-    if location_id is None:
-        if _same_place(location_name, jurisdiction.district_name):
-            if city_name is not None and not _same_place(city_name, jurisdiction.city_name):
-                return "other"
-            return "district"
-        if _same_place(location_name, jurisdiction.city_name):
-            return "city"
-    elif location_name is not None:
+    if location_id is not None:
+        return "other"
+    if _same_place(location_name, jurisdiction.district_name):
+        if city_name is not None and not _same_place(city_name, jurisdiction.city_name):
+            return "other"
+        return "district"
+    if _same_place(location_name, jurisdiction.city_name):
+        return "city"
+    if location_name is not None:
         return "other"
     if city_id is not None:
         return "city" if _same_place(city_id, jurisdiction.city_id) else "other"
