@@ -119,7 +119,8 @@
             "dailysteps": "Daily Forecast Days (3-10)",
             "hourlysteps": "Hourly Forecast Hours (24-168)",
             "custom_ui": "Enable Custom UI Support (global)",
-            "custom_more_info": "Replace native detail popup"
+            "custom_more_info": "Replace native detail popup",
+            "enable_minutely": "Enable Minutely Precipitation Forecast"
           }
         }
       },

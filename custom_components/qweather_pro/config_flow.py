@@ -33,6 +33,7 @@ from .const import (
     CONF_JWT_RECONFIGURE_CHOICE,
     CONF_CUSTOM_UI,
     CONF_CUSTOM_MORE_INFO,
+    CONF_ENABLE_MINUTELY,
     SUBENTRY_TYPE_LOCATION,
     DEFAULT_UPDATE_INTERVAL,
     LANGUAGE_MAP,
@@ -104,6 +105,7 @@ def _location_options_schema_fields(
     )
     fields[probatio.Required(CONF_CUSTOM_UI, default=current.get(CONF_CUSTOM_UI, False))] = selector.BooleanSelector()
     fields[probatio.Required(CONF_CUSTOM_MORE_INFO, default=current.get(CONF_CUSTOM_MORE_INFO, False))] = selector.BooleanSelector()
+    fields[probatio.Required(CONF_ENABLE_MINUTELY, default=bool(current.get(CONF_ENABLE_MINUTELY, True)))] = selector.BooleanSelector()
     return fields
 
 

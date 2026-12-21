@@ -12,11 +12,12 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import QWeatherConfigEntry
-from .const import ATTRIBUTION, LOGGER
+from .const import ATTRIBUTION, DOMAIN, LOGGER
 from .coordinator import QWeatherUpdateCoordinator
 
 @dataclass(frozen=True, kw_only=True)
@@ -157,11 +158,19 @@ async def async_setup_entry(
 ) -> None:
     """设置平台实体（每位置一组）."""
     runtime = entry.runtime_data
+    ent_reg = er.async_get(hass) if hass is not None else None
     for subentry_id, coordinator in runtime.coordinators.items():
+        if not coordinator.minutely_enabled and ent_reg is not None:
+            stale_entity_id = ent_reg.async_get_entity_id(
+                "sensor", DOMAIN, f"{subentry_id}_precipitation_summary"
+            )
+            if stale_entity_id is not None:
+                ent_reg.async_remove(stale_entity_id)
         async_add_entities(
             (
                 QWeatherSensor(coordinator, subentry_id, description)
                 for description in SENSOR_DESCRIPTIONS
+                if description.key != "precipitation_summary" or coordinator.minutely_enabled
             ),
             config_subentry_id=subentry_id,
         )

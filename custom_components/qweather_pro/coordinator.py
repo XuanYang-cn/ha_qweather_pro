@@ -21,6 +21,7 @@ from .const import (
     DOMAIN, CONF_API_KEY, CONF_LOCATION_ID, CONF_USE_TOKEN,
     CONF_PROJECT_ID, CONF_KEY_ID, CONF_PRIVATE_KEY, CONF_ISS,
     SUGGESTION_TYPE_MAP, CONF_DAILYSTEPS, CONF_HOURLYSTEPS,
+    CONF_ENABLE_MINUTELY,
     resolve_update_interval, LANGUAGE_MAP, LOGGER
 )
 from .condition import CONDITION_MAP
@@ -251,6 +252,11 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:  # noqa: BLE001 - 保存失败仅记日志
             LOGGER.debug("QWeather 持久化缓存保存失败: %s", err)
 
+    @property
+    def minutely_enabled(self) -> bool:
+        """是否启用分钟级降水轮询（默认 True，保持与上游向后兼容）."""
+        return bool(self.subentry.data.get(CONF_ENABLE_MINUTELY, True))
+
     def _to_f(self, val: Any, default: float | None = None) -> float | None:
         """数值安全转换工具."""
         try:
@@ -441,8 +447,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tasks.append(self.api.get_hourly(lat, lon, h_val, qweather_lang))
             task_map.append("hourly")
 
-        # 分钟降水
-        if self._should_update("minutely", TTL_MINUTELY):
+        # 分钟降水（按位置选项开关，关闭后跳过接口请求并清理遗留缓存）
+        if not self.minutely_enabled:
+            self._cache_data["minutely"] = {}
+            self._last_update_times.pop("minutely", None)
+            self._cache_meta.pop("minutely", None)
+        elif self._should_update("minutely", TTL_MINUTELY):
             tasks.append(self.api.get_minutely(lat, lon, restricted_lang))
             task_map.append("minutely")
 
