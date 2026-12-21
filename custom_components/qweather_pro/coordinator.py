@@ -356,13 +356,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (TypeError, ValueError):
             return None
 
-    def _store_household_warning_responses(
+    def _validate_household_warning_batch(
         self,
         city_response: Mapping[str, Any],
         district_response: Mapping[str, Any],
         refresh_time: datetime,
-    ) -> None:
-        """Store two source snapshots only when they form one coherent batch."""
+    ) -> tuple[str, str | None, datetime | None]:
+        """Validate batch timestamp coherence and freshness without mutating state."""
         city_time = self._provider_time_from_response("warning", city_response)
         district_time = self._provider_time_from_response("warning", district_response)
         city_timestamp = self._parse_provider_time(city_time)
@@ -372,7 +372,10 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and district_timestamp is not None
             and city_timestamp != district_timestamp
         ):
-            raise WarningContractError("Warning source snapshots have different times")
+            raise WarningContractError(
+                "Warning source snapshots have different times",
+                error_code="source_snapshot_time_mismatch",
+            )
         provider_time = city_time or district_time
         provider_timestamp = city_timestamp or district_timestamp
         if provider_timestamp is not None:
@@ -380,15 +383,19 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "warning", provider_timestamp, refresh_time
             )
             if outcome != "success":
-                if outcome == "stale" and self._cache_data["warning"] is None:
-                    self._cache_data["warning"] = {
-                        "metadata": {"updateTime": provider_time},
-                        "city_alerts": city_response["alerts"],
-                        "district_alerts": district_response["alerts"],
-                    }
-                self._last_update_results["warning"] = outcome
-                return
+                return outcome, provider_time, provider_timestamp
+        return "success", provider_time, provider_timestamp
 
+    def _store_household_warning_responses(
+        self,
+        city_response: Mapping[str, Any],
+        district_response: Mapping[str, Any],
+        refresh_time: datetime,
+        *,
+        provider_time: str | None,
+        provider_timestamp: datetime | None,
+    ) -> None:
+        """Commit warning cache and success time only after contract validation succeeds."""
         self._cache_data["warning"] = {
             "metadata": {"updateTime": provider_time} if provider_time else {},
             "city_alerts": city_response["alerts"],
@@ -400,10 +407,14 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._latest_provider_times["warning"] = provider_timestamp
 
     def _empty_household_warning_contract(
-        self, state: str, now: datetime | None
+        self,
+        state: str,
+        now: datetime | None,
+        *,
+        error_code: str | None = None,
     ) -> dict[str, Any]:
         """Hide local warning content whenever its household contract is unhealthy."""
-        return {
+        contract: dict[str, Any] = {
             "state": state,
             "jurisdiction": (
                 self.warning_jurisdiction.label if self.warning_jurisdiction else None
@@ -414,6 +425,9 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "history": [],
             "published_at": now.isoformat() if now is not None else None,
         }
+        if error_code is not None:
+            contract["error_code"] = error_code
+        return contract
 
     def _warning_history_key(self) -> str:
         """Keep the private source-history key tied to one configured jurisdiction."""
@@ -449,11 +463,30 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._household_warning_contract["history"] = self._warning_history.events
         await self._warning_history_store.async_save(self._warning_history.as_storage())
 
-    def _set_household_warning_failure(self, state: str, now: datetime) -> None:
+    def _set_household_warning_failure(
+        self,
+        state: str,
+        now: datetime,
+        *,
+        error_code: str | None = None,
+    ) -> None:
         """Hide local warning content whenever its household contract is unhealthy."""
         self._household_warning_contract = self._empty_household_warning_contract(
             state,
             now,
+            error_code=error_code,
+        )
+
+    def _record_household_warning_contract_error(
+        self, error_code: str, now: datetime
+    ) -> None:
+        """Log a sanitized warning contract rejection and publish its error code."""
+        LOGGER.warning("QWeather local warning contract rejected (%s)", error_code)
+        self._last_update_results["warning"] = "contract_error"
+        self._set_household_warning_failure(
+            "contract_error",
+            now,
+            error_code=error_code,
         )
 
     @staticmethod
@@ -513,32 +546,29 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         city_response: Mapping[str, Any],
         district_response: Mapping[str, Any],
         now: datetime,
-    ) -> None:
+    ) -> bool:
         """Publish the provider batch only after every applicable record normalizes."""
         if self.warning_jurisdiction is None:
             self._set_household_warning_failure("uninitialized", now)
-            return
-        try:
-            city_alerts = alerts_for_configured_source(
-                city_response["alerts"],
-                self.warning_jurisdiction,
-                "city",
-            )
-            district_alerts = alerts_for_configured_source(
-                district_response["alerts"],
-                self.warning_jurisdiction,
-                "district",
-            )
-            contract = build_household_warning_contract(
-                self.warning_jurisdiction,
-                city_alerts=city_alerts,
-                district_alerts=district_alerts,
-                now=now,
-            )
-            await self._publish_household_warning_contract(contract, now)
-        except WarningContractError:
-            self._last_update_results["warning"] = "contract_error"
-            self._set_household_warning_failure("contract_error", now)
+            return False
+        city_alerts = alerts_for_configured_source(
+            city_response["alerts"],
+            self.warning_jurisdiction,
+            "city",
+        )
+        district_alerts = alerts_for_configured_source(
+            district_response["alerts"],
+            self.warning_jurisdiction,
+            "district",
+        )
+        contract = build_household_warning_contract(
+            self.warning_jurisdiction,
+            city_alerts=city_alerts,
+            district_alerts=district_alerts,
+            now=now,
+        )
+        await self._publish_household_warning_contract(contract, now)
+        return True
 
     async def _async_refresh_household_warnings(
         self, language: str, refresh_time: datetime
@@ -564,8 +594,10 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
         except QuantizedLocationMismatch:
             async with self._snapshot_lock:
-                self._last_update_results["warning"] = "contract_error"
-                self._set_household_warning_failure("contract_error", refresh_time)
+                self._record_household_warning_contract_error(
+                    "quantized_location_mismatch",
+                    refresh_time,
+                )
             return
         except Exception as error:
             async with self._snapshot_lock:
@@ -586,24 +618,43 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         async with self._snapshot_lock:
             try:
-                self._store_household_warning_responses(
-                    city_response,
-                    district_response,
-                    refresh_time,
-                )
-                if self._last_update_results["warning"] == "success":
-                    await self._refresh_household_warning_contract(
+                outcome, provider_time, provider_timestamp = (
+                    self._validate_household_warning_batch(
                         city_response,
                         district_response,
                         refresh_time,
                     )
-                elif self._last_update_results["warning"] in {"unchanged", "stale"}:
-                    self._set_household_warning_failure("stale", refresh_time)
+                )
+                if outcome == "success":
+                    if await self._refresh_household_warning_contract(
+                        city_response,
+                        district_response,
+                        refresh_time,
+                    ):
+                        self._store_household_warning_responses(
+                            city_response,
+                            district_response,
+                            refresh_time,
+                            provider_time=provider_time,
+                            provider_timestamp=provider_timestamp,
+                        )
                 else:
-                    self._set_household_warning_failure("failed", refresh_time)
-            except WarningContractError:
-                self._last_update_results["warning"] = "contract_error"
-                self._set_household_warning_failure("contract_error", refresh_time)
+                    if outcome == "stale" and self._cache_data["warning"] is None:
+                        self._cache_data["warning"] = {
+                            "metadata": {"updateTime": provider_time},
+                            "city_alerts": city_response["alerts"],
+                            "district_alerts": district_response["alerts"],
+                        }
+                    self._last_update_results["warning"] = outcome
+                    if outcome in {"unchanged", "stale"}:
+                        self._set_household_warning_failure("stale", refresh_time)
+                    else:
+                        self._set_household_warning_failure("failed", refresh_time)
+            except WarningContractError as error:
+                self._record_household_warning_contract_error(
+                    error.error_code,
+                    refresh_time,
+                )
 
     async def _async_ensure_location_verified(self) -> tuple[str, str]:
         """Verify the configured QWeather location once and return (lon, lat)."""

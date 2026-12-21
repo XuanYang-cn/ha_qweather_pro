@@ -9,7 +9,6 @@ from custom_components.qweather_pro.household_warnings import (
     WarningJurisdiction,
     alerts_for_configured_source,
     build_household_warning_contract,
-    split_household_alerts,
 )
 
 
@@ -223,53 +222,118 @@ def test_provider_type_is_used_as_a_stable_hazard_code_before_name_fallback() ->
     assert contract["effective_warnings"][0]["hazard_name"] == "Localized rain name"
 
 
+def test_missing_optional_warning_fields_succeed_with_none_values() -> None:
+    warning = _warning()
+    for field in ("instruction", "senderName", "effectiveTime", "expireTime"):
+        warning.pop(field)
+
+    contract = build_household_warning_contract(
+        JURISDICTION,
+        city_alerts=[warning],
+        district_alerts=[],
+        now=NOW,
+    )
+
+    assert contract["state"] == "active"
+    published = contract["effective_warnings"][0]
+    assert published["hazard_id"] == "rain"
+    assert published["level"] == "yellow"
+    assert published["instruction"] is None
+    assert published["sender"] is None
+    assert published["effective"] is None
+    assert published["expires"] is None
+
+
+def test_blank_optional_warning_fields_normalize_to_none() -> None:
+    warning = _warning()
+    warning["instruction"] = "   "
+    warning["senderName"] = ""
+    warning["effectiveTime"] = None
+    warning["expireTime"] = "  "
+
+    contract = build_household_warning_contract(
+        JURISDICTION,
+        city_alerts=[warning],
+        district_alerts=[],
+        now=NOW,
+    )
+
+    published = contract["effective_warnings"][0]
+    assert published["instruction"] is None
+    assert published["sender"] is None
+    assert published["effective"] is None
+    assert published["expires"] is None
+
+
 @pytest.mark.parametrize(
-    "warning",
+    ("warning", "expected_code"),
     [
-        _warning(level=None, title="暴雨预警"),
-        _warning(hazard_code="", hazard_name=""),
-        {**_warning(), "issuedTime": "not-a-time"},
+        (_warning(level=None, title="暴雨预警"), "missing_level"),
+        (_warning(hazard_code="", hazard_name=""), "missing_hazard_name"),
+        ({**_warning(), "issuedTime": "not-a-time"}, "invalid_issued_time"),
+        ({**_warning(), "effectiveTime": "not-a-time"}, "invalid_effective_time"),
+        ({**_warning(), "effectiveTime": "2026-07-14T08:00:00"}, "invalid_effective_time"),
+        ({**_warning(), "expireTime": "not-a-time"}, "invalid_expire_time"),
+        ({**_warning(), "expireTime": "2026-07-14T12:00:00"}, "invalid_expire_time"),
+        ({**_warning(), "description": "   "}, "missing_text"),
     ],
 )
-def test_any_unusable_applicable_record_rejects_the_whole_contract(warning) -> None:
-    with pytest.raises(WarningContractError):
+def test_any_unusable_applicable_record_rejects_the_whole_contract(
+    warning, expected_code: str
+) -> None:
+    with pytest.raises(WarningContractError) as exc_info:
         build_household_warning_contract(
             JURISDICTION,
             city_alerts=[warning],
             district_alerts=[],
             now=NOW,
         )
+    assert exc_info.value.error_code == expected_code
 
 
-def test_split_uses_structured_jurisdiction_and_excludes_an_other_district() -> None:
-    city, district = split_household_alerts(
-        [
-            _warning(warning_id="city", scope="city"),
-            _warning(warning_id="district", scope="district"),
-            _warning(warning_id="other", scope="other"),
-        ],
-        JURISDICTION,
-    )
+def test_top_level_alert_id_is_never_treated_as_a_foreign_location_id() -> None:
+    by_name = _warning(warning_id="alert-serial-999999")
+    by_name.pop("administrativeLevel")
+    by_name.pop("location")
+    by_name["name"] = JURISDICTION.district_name
 
-    assert [warning["id"] for warning in city] == ["city"]
-    assert [warning["id"] for warning in district] == ["district"]
+    by_adm2 = _warning(warning_id="alert-serial-888888")
+    by_adm2.pop("administrativeLevel")
+    by_adm2.pop("location")
+    by_adm2["adm2"] = JURISDICTION.city_name
+
+    by_nested_name = _warning(warning_id="alert-serial-777777")
+    by_nested_name.pop("administrativeLevel")
+    by_nested_name["location"] = {"name": JURISDICTION.district_name}
+
+    by_record_location_id = _warning(warning_id="alert-serial-666666")
+    by_record_location_id.pop("administrativeLevel")
+    by_record_location_id.pop("location")
+    by_record_location_id["locationId"] = JURISDICTION.city_id
+
+    assert alerts_for_configured_source([by_name, by_nested_name], JURISDICTION, "district") == [
+        by_name,
+        by_nested_name,
+    ]
+    assert alerts_for_configured_source([by_adm2, by_record_location_id], JURISDICTION, "city") == [
+        by_adm2,
+        by_record_location_id,
+    ]
 
 
-def test_split_rejects_unknown_or_conflicting_applicability_atomically() -> None:
-    unknown = _warning()
-    unknown.pop("administrativeLevel")
-    unknown.pop("location")
+def test_source_boundary_rejects_bare_or_conflicting_jurisdictions() -> None:
     bare_scope = _warning()
     bare_scope.pop("location")
     conflict = _warning(scope="city")
     conflict["location"] = _location("district")
 
-    with pytest.raises(WarningContractError):
-        split_household_alerts([unknown], JURISDICTION)
-    with pytest.raises(WarningContractError):
-        split_household_alerts([bare_scope], JURISDICTION)
-    with pytest.raises(WarningContractError):
-        split_household_alerts([conflict], JURISDICTION)
+    with pytest.raises(WarningContractError) as bare_exc:
+        alerts_for_configured_source([bare_scope], JURISDICTION, "city")
+    assert bare_exc.value.error_code == "missing_jurisdiction"
+
+    with pytest.raises(WarningContractError) as conflict_exc:
+        alerts_for_configured_source([conflict], JURISDICTION, "city")
+    assert conflict_exc.value.error_code == "conflicting_jurisdiction"
 
 
 def test_source_boundary_accepts_untagged_records_and_excludes_explicitly_foreign_ones() -> None:
@@ -284,9 +348,10 @@ def test_source_boundary_accepts_untagged_records_and_excludes_explicitly_foreig
     )
 
     assert city_alerts == [untagged]
-    with pytest.raises(WarningContractError):
+    with pytest.raises(WarningContractError) as exc_info:
         alerts_for_configured_source(
             [_warning(scope="district")],
             JURISDICTION,
             "city",
         )
+    assert exc_info.value.error_code == "source_scope_mismatch"

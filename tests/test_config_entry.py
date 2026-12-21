@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import logging
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock
@@ -190,7 +191,7 @@ def _patch_provider_clients(monkeypatch, clients: ProviderClients) -> None:
     monkeypatch.setattr(
         integration,
         "async_get_integration",
-        AsyncMock(return_value=SimpleNamespace(version="1.1.6-yx.0")),
+        AsyncMock(return_value=SimpleNamespace(version="1.1.6.0")),
     )
     monkeypatch.setattr(
         integration.QWeatherUpdateCoordinator,
@@ -535,7 +536,129 @@ async def test_mismatched_city_and_district_source_times_are_an_atomic_contract_
     assert await integration.async_setup_entry(hass, entry)
 
     assert entry.runtime_data.data["household_warning"]["state"] == "contract_error"
+    assert (
+        entry.runtime_data.data["household_warning"]["error_code"]
+        == "source_snapshot_time_mismatch"
+    )
     assert entry.runtime_data.data["warning"] == []
+
+
+async def test_warning_contract_error_logs_sanitized_code_and_preserves_last_success_time(
+    hass,
+    monkeypatch,
+    caplog,
+) -> None:
+    """Contract rejections emit a sanitized warning, expose error_code, and keep prior timestamps."""
+    qweather = FakeQWeatherClient()
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[_warning("rain-1", expire_time="2026-07-14T12:00+08:00")],
+        district_alerts=[],
+        update_time="2026-07-14T08:00+08:00",
+    )
+    _patch_provider_clients(
+        monkeypatch,
+        ProviderClients(qweather=qweather),
+    )
+    entry = _config_entry()
+
+    assert await integration.async_setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    initial_warning_status = dict(coordinator.data["dataset_status"]["warning"])
+    clock = MutableClock(datetime.fromisoformat(initial_warning_status["last_success_time"]))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[
+            {
+                **_warning(
+                    "bad-level-1",
+                    headline="Synthetic Private Payload Headline",
+                    expire_time="2026-07-14T12:00+08:00",
+                ),
+                "severity": None,
+            }
+        ],
+        district_alerts=[],
+        update_time="2026-07-14T08:30+08:00",
+    )
+    clock.advance(timedelta(minutes=30))
+
+    with caplog.at_level(logging.WARNING):
+        await coordinator.warning_coordinator.async_refresh()
+
+    contract = coordinator.data["household_warning"]
+    status = coordinator.data["dataset_status"]["warning"]
+    assert contract["state"] == "contract_error"
+    assert contract["error_code"] == "missing_level"
+    assert status == {
+        "provider_time": "2026-07-14T08:00+08:00",
+        "last_success_time": initial_warning_status["last_success_time"],
+        "last_update_result": "contract_error",
+        "state": "stale",
+    }
+    assert "missing_level" in caplog.text
+    for forbidden in (
+        "weather-api.example.invalid",
+        "Synthetic City",
+        "Synthetic District",
+        "Synthetic Private Payload Headline",
+        "120.00",
+        "30.00",
+        "120.10",
+        "30.10",
+    ):
+        assert forbidden not in caplog.text
+
+
+async def test_warning_city_location_mismatch_logs_sanitized_code_and_preserves_last_success_time(
+    hass,
+    monkeypatch,
+    caplog,
+) -> None:
+    """City coordinate verification mismatch sets error_code without leaking private location data."""
+    qweather = FakeQWeatherClient()
+    _patch_provider_clients(
+        monkeypatch,
+        ProviderClients(qweather=qweather),
+    )
+    entry = _config_entry()
+
+    assert await integration.async_setup_entry(hass, entry)
+    coordinator = entry.runtime_data
+    initial_success = coordinator.data["dataset_status"]["warning"]["last_success_time"]
+    clock = MutableClock(datetime.fromisoformat(initial_success))
+    monkeypatch.setattr(coordinator, "_now", clock.now)
+
+    qweather.location_responses["synthetic-city"] = {
+        "code": "200",
+        "location": [
+            {
+                "id": "synthetic-wrong-city",
+                "name": "Wrong City",
+                "country": "Synthetic Country",
+                "adm1": "Synthetic Province",
+                "adm2": "Wrong City",
+                "lon": "121.00",
+                "lat": "31.00",
+            }
+        ],
+    }
+    clock.advance(timedelta(minutes=30))
+
+    with caplog.at_level(logging.WARNING):
+        await coordinator.warning_coordinator.async_refresh()
+
+    contract = coordinator.data["household_warning"]
+    status = coordinator.data["dataset_status"]["warning"]
+    assert contract["state"] == "contract_error"
+    assert contract["error_code"] == "quantized_location_mismatch"
+    assert status["last_success_time"] == initial_success
+    assert status["last_update_result"] == "contract_error"
+    assert "quantized_location_mismatch" in caplog.text
+    for forbidden in ("Wrong City", "Synthetic City", "Synthetic District", "121.00", "31.00"):
+        assert forbidden not in caplog.text
 
 
 async def test_existing_entry_with_a_mismatched_structured_location_fails_before_weather_requests(
@@ -1184,10 +1307,12 @@ async def test_warning_failure_retains_snapshot_until_successful_clear(
 ) -> None:
     """A provider error hides the effective list but remains a distinct state."""
     qweather = FakeQWeatherClient()
-    qweather.responses["warning"]["metadata"]["updateTime"] = (
-        "2026-07-14T08:00+08:00"
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[_warning("rain-1")],
+        district_alerts=[],
+        update_time="2026-07-14T08:00+08:00",
     )
-    qweather.responses["warning"]["alerts"] = [_warning("rain-1")]
     _patch_provider_clients(
         monkeypatch,
         ProviderClients(qweather=qweather),
@@ -1196,9 +1321,11 @@ async def test_warning_failure_retains_snapshot_until_successful_clear(
 
     assert await integration.async_setup_entry(hass, entry)
     coordinator = entry.runtime_data
+    assert coordinator.data["household_warning"]["state"] == "active"
     initial_success = coordinator.data["dataset_status"]["warning"]["last_success_time"]
     clock = MutableClock(datetime.fromisoformat(initial_success))
     monkeypatch.setattr(coordinator, "_now", clock.now)
+    qweather.warning_responses = {}
     qweather.responses["warning"] = {"code": "401"}
     clock.advance(timedelta(minutes=30))
 
@@ -1220,7 +1347,12 @@ async def test_warning_successful_empty_and_expired_items_clear_active_state(
 ) -> None:
     """Only a success-empty response or explicit expiry clears active warnings."""
     qweather = FakeQWeatherClient()
-    qweather.responses["warning"]["alerts"] = [_warning("rain-1")]
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[_warning("rain-1")],
+        district_alerts=[],
+        update_time="2026-07-14T08:00+08:00",
+    )
     _patch_provider_clients(
         monkeypatch,
         ProviderClients(qweather=qweather),
@@ -1229,13 +1361,16 @@ async def test_warning_successful_empty_and_expired_items_clear_active_state(
 
     assert await integration.async_setup_entry(hass, entry)
     coordinator = entry.runtime_data
+    assert coordinator.data["household_warning"]["state"] == "active"
     initial_success = coordinator.data["dataset_status"]["warning"]["last_success_time"]
     clock = MutableClock(datetime.fromisoformat(initial_success))
     monkeypatch.setattr(coordinator, "_now", clock.now)
-    qweather.responses["warning"] = {
-        "metadata": {"updateTime": "2026-07-14T08:30+08:00"},
-        "alerts": [],
-    }
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[],
+        district_alerts=[],
+        update_time="2026-07-14T08:30+08:00",
+    )
     clock.advance(timedelta(minutes=30))
 
     await coordinator.async_refresh()
@@ -1243,19 +1378,22 @@ async def test_warning_successful_empty_and_expired_items_clear_active_state(
     assert coordinator.data["warning"] == []
     assert coordinator.data["dataset_status"]["warning"]["state"] == "fresh"
 
-    qweather.responses["warning"] = {
-        "metadata": {"updateTime": "2026-07-14T09:00+08:00"},
-        "alerts": [
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[
             _warning(
                 "expired-1",
                 expire_time="2026-07-14T09:00+08:00",
             )
         ],
-    }
+        district_alerts=[],
+        update_time="2026-07-14T09:00+08:00",
+    )
     clock.advance(timedelta(minutes=30))
     await coordinator.async_refresh()
 
     assert coordinator.data["warning"] == []
+    assert coordinator.data["household_warning"]["state"] == "clear"
 
 
 async def test_warning_successful_empty_without_provider_time_is_confirmed_clear(
@@ -1264,7 +1402,12 @@ async def test_warning_successful_empty_without_provider_time_is_confirmed_clear
 ) -> None:
     """A provider success can confirm a clear even without a source timestamp."""
     qweather = FakeQWeatherClient()
-    qweather.responses["warning"]["alerts"] = [_warning("rain-1")]
+    _set_warning_source_responses(
+        qweather,
+        city_alerts=[_warning("rain-1")],
+        district_alerts=[],
+        update_time="2026-07-14T08:00+08:00",
+    )
     clients = ProviderClients(qweather=qweather)
     entities = _capture_platform_entities(hass)
     _patch_provider_clients(monkeypatch, clients)
@@ -1276,9 +1419,11 @@ async def test_warning_successful_empty_without_provider_time_is_confirmed_clear
         for entity in entities
         if entity.unique_id == f"{entry.entry_id}_warning_info"
     )
+    assert warning_sensor.native_value == "active"
     initial_success = coordinator.data["dataset_status"]["warning"]["last_success_time"]
     clock = MutableClock(datetime.fromisoformat(initial_success))
     monkeypatch.setattr(coordinator, "_now", clock.now)
+    qweather.warning_responses = {}
     qweather.responses["warning"] = {"code": "200", "alerts": []}
     clock.advance(timedelta(minutes=30))
 

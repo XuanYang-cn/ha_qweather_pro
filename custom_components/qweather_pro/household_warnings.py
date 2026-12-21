@@ -59,6 +59,15 @@ _SCOPE_ALIASES: dict[str, WarningScope] = {
 class WarningContractError(ValueError):
     """Raised when an applicable provider record cannot form a safe contract."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "warning_contract_error",
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
 
 @dataclass(frozen=True, slots=True)
 class WarningJurisdiction:
@@ -93,28 +102,68 @@ class _WarningEvent:
     hazard_id: str
     hazard_name: str
     issued_at: datetime
-    active_warning: dict[str, str] | None
+    active_warning: dict[str, str | None] | None
 
 
-def _required_text(value: object, field: str) -> str:
+def _required_text(value: object, field: str, *, error_code: str) -> str:
     if isinstance(value, str) and value.strip():
         return value.strip()
-    raise WarningContractError(f"Warning record has no reliable {field}")
+    raise WarningContractError(
+        f"Warning record has no reliable {field}",
+        error_code=error_code,
+    )
 
 
 def _optional_text(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _provider_time(value: object, field: str) -> tuple[str, datetime]:
-    text = _required_text(value, field)
+def _first_present(record: Mapping[str, Any], *names: str) -> object:
+    for name in names:
+        value = record.get(name)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return value
+    return None
+
+
+def _provider_time(
+    value: object, field: str, *, field_code: str
+) -> tuple[str, datetime]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise WarningContractError(
+            f"Warning record has no reliable {field}",
+            error_code=f"missing_{field_code}",
+        )
+    if not isinstance(value, str):
+        raise WarningContractError(
+            f"Warning record has an invalid {field}",
+            error_code=f"invalid_{field_code}",
+        )
+    text = value.strip()
     try:
         timestamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as error:
-        raise WarningContractError(f"Warning record has an invalid {field}") from error
+        raise WarningContractError(
+            f"Warning record has an invalid {field}",
+            error_code=f"invalid_{field_code}",
+        ) from error
     if timestamp.tzinfo is None:
-        raise WarningContractError(f"Warning record has an invalid {field}")
+        raise WarningContractError(
+            f"Warning record has an invalid {field}",
+            error_code=f"invalid_{field_code}",
+        )
     return text, timestamp
+
+
+def _optional_provider_time(
+    value: object, field: str, *, field_code: str
+) -> tuple[str | None, datetime | None]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None, None
+    return _provider_time(value, field, field_code=field_code)
 
 
 def _first_text(record: Mapping[str, Any], *names: str) -> str | None:
@@ -136,7 +185,10 @@ def _event_type(record: Mapping[str, Any]) -> tuple[str, str]:
     code = code or _first_text(record, "eventCode", "typeCode", "type_id", "type")
     name = name or _first_text(record, "typeName", "type")
     if name is None:
-        raise WarningContractError("Warning record has no reliable hazard name")
+        raise WarningContractError(
+            "Warning record has no reliable hazard name",
+            error_code="missing_hazard_name",
+        )
     # A provider type name is a structured field. It is a deterministic last
     # resort only when an otherwise usable record lacks a dedicated type code.
     return code or f"provider-name:{name.casefold()}", name
@@ -159,7 +211,10 @@ def _warning_level(record: Mapping[str, Any], title: str) -> str:
     for marker, level in _TITLE_LEVELS:
         if marker in title:
             return level
-    raise WarningContractError("Warning record has no reliable level")
+    raise WarningContractError(
+        "Warning record has no reliable level",
+        error_code="missing_level",
+    )
 
 
 def _is_clear(record: Mapping[str, Any], title: str) -> bool:
@@ -177,24 +232,33 @@ def _normalize_event(
     now: datetime,
 ) -> _WarningEvent:
     hazard_id, hazard_name = _event_type(record)
-    title = _optional_text(record.get("headline") or record.get("title"))
+    title = _first_text(record, "headline", "title")
     issued, issued_at = _provider_time(
-        record.get("issuedTime") or record.get("pubTime"), "issued time"
+        _first_present(record, "issuedTime", "pubTime"),
+        "issued time",
+        field_code="issued_time",
     )
     if _is_clear(record, title or ""):
         return _WarningEvent(source_level, hazard_id, hazard_name, issued_at, None)
     if title is None:
-        raise WarningContractError("Warning record has no reliable title")
+        raise WarningContractError(
+            "Warning record has no reliable title",
+            error_code="missing_title",
+        )
 
-    effective, _ = _provider_time(
-        record.get("effectiveTime") or record.get("startTime"), "effective time"
+    effective, _ = _optional_provider_time(
+        _first_present(record, "effectiveTime", "startTime"),
+        "effective time",
+        field_code="effective_time",
     )
-    expires, expires_at = _provider_time(
-        record.get("expireTime") or record.get("endTime"), "expiry time"
+    expires, expires_at = _optional_provider_time(
+        _first_present(record, "expireTime", "endTime"),
+        "expiry time",
+        field_code="expire_time",
     )
-    if expires_at <= now:
+    if expires_at is not None and expires_at <= now:
         return _WarningEvent(source_level, hazard_id, hazard_name, issued_at, None)
-    active_warning = {
+    active_warning: dict[str, str | None] = {
         "hazard_id": hazard_id,
         "hazard_name": hazard_name,
         "level": _warning_level(record, title),
@@ -204,11 +268,13 @@ def _normalize_event(
         "effective": effective,
         "expires": expires,
         "title": title,
-        "text": _required_text(record.get("description") or record.get("text"), "text"),
-        "instruction": _required_text(
-            record.get("instruction") or record.get("defense"), "instruction"
+        "text": _required_text(
+            _first_present(record, "description", "text"),
+            "text",
+            error_code="missing_text",
         ),
-        "sender": _required_text(record.get("senderName") or record.get("sender"), "sender"),
+        "instruction": _first_text(record, "instruction", "defense"),
+        "sender": _first_text(record, "senderName", "sender"),
         "source": "QWeather",
     }
     return _WarningEvent(source_level, hazard_id, hazard_name, issued_at, active_warning)
@@ -220,13 +286,19 @@ def _current_source_warnings(
     source_level: WarningSourceLevel,
     jurisdiction: WarningJurisdiction,
     now: datetime,
-) -> dict[str, dict[str, str]]:
+) -> dict[str, dict[str, str | None]]:
     if not isinstance(alerts, list):
-        raise WarningContractError("Warning provider response has no alert list")
+        raise WarningContractError(
+            "Warning provider response has no alert list",
+            error_code="invalid_alert_list",
+        )
     latest: dict[str, tuple[datetime, int, _WarningEvent]] = {}
     for index, record in enumerate(alerts):
         if not isinstance(record, Mapping):
-            raise WarningContractError("Warning provider response contains an invalid record")
+            raise WarningContractError(
+                "Warning provider response contains an invalid record",
+                error_code="invalid_alert_record",
+            )
         event = _normalize_event(
             record,
             source_level=source_level,
@@ -243,11 +315,11 @@ def _current_source_warnings(
     }
 
 
-def _effective_warning(sources: list[dict[str, str]]) -> dict[str, str | int]:
+def _effective_warning(sources: list[dict[str, str | None]]) -> dict[str, str | int | None]:
     winner = sources[0]
     for candidate in sources[1:]:
-        candidate_rank = _LEVELS[candidate["level"]]
-        winner_rank = _LEVELS[winner["level"]]
+        candidate_rank = _LEVELS[str(candidate["level"])]
+        winner_rank = _LEVELS[str(winner["level"])]
         if candidate_rank > winner_rank or (
             candidate_rank == winner_rank and candidate["source_level"] == "city"
         ):
@@ -285,7 +357,10 @@ def _published_scope(record: Mapping[str, Any]) -> WarningScope | None:
     try:
         return _SCOPE_ALIASES[scope.casefold()]
     except KeyError as error:
-        raise WarningContractError("Warning record has no reliable jurisdiction") from error
+        raise WarningContractError(
+            "Warning record has no reliable jurisdiction",
+            error_code="invalid_jurisdiction_scope",
+        ) from error
 
 
 def _identified_scope(
@@ -293,7 +368,12 @@ def _identified_scope(
 ) -> WarningScope | None:
     """Identify an alert's target using structured provider location fields."""
     location = _location_mapping(record)
-    location_id = _location_text(record, location, "locationId", "areaId", "id")
+    # Never read top-level record["id"], which is the provider's alert ID rather
+    # than a location identifier.
+    location_id = (
+        _first_text(location, "locationId", "areaId", "id")
+        or _first_text(record, "locationId", "areaId")
+    )
     location_name = _location_text(record, location, "locationName", "areaName", "name")
     city_id = _location_text(record, location, "cityId", "parentId")
     city_name = _location_text(record, location, "cityName", "adm2")
@@ -334,37 +414,21 @@ def _scope_for_record(
     if declared_scope == "other" or identified_scope == "other":
         return "other"
     if declared_scope is None and identified_scope is None:
-        raise WarningContractError("Warning record has no reliable jurisdiction")
+        raise WarningContractError(
+            "Warning record has no reliable jurisdiction",
+            error_code="missing_jurisdiction",
+        )
     if identified_scope is not None:
         if declared_scope is not None and declared_scope != identified_scope:
-            raise WarningContractError("Warning record has conflicting jurisdiction")
+            raise WarningContractError(
+                "Warning record has conflicting jurisdiction",
+                error_code="conflicting_jurisdiction",
+            )
         return identified_scope
-    raise WarningContractError("Warning record has no reliable jurisdiction")
-
-
-def split_household_alerts(
-    alerts: object,
-    jurisdiction: WarningJurisdiction,
-) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Separate configured city/district records before normalization.
-
-    Explicitly foreign districts are excluded. Any record whose applicability
-    cannot be established from structured provider fields rejects the complete
-    snapshot instead of publishing a partial warning set.
-    """
-    if not isinstance(alerts, list):
-        raise WarningContractError("Warning provider response has no alert list")
-    city: list[Mapping[str, Any]] = []
-    district: list[Mapping[str, Any]] = []
-    for record in alerts:
-        if not isinstance(record, Mapping):
-            raise WarningContractError("Warning provider response contains an invalid record")
-        scope = _scope_for_record(record, jurisdiction)
-        if scope == "city":
-            city.append(record)
-        elif scope == "district":
-            district.append(record)
-    return city, district
+    raise WarningContractError(
+        "Warning record has no reliable jurisdiction",
+        error_code="missing_jurisdiction",
+    )
 
 
 def alerts_for_configured_source(
@@ -379,11 +443,17 @@ def alerts_for_configured_source(
     endpoint; explicitly foreign districts stay excluded.
     """
     if not isinstance(alerts, list):
-        raise WarningContractError("Warning provider response has no alert list")
+        raise WarningContractError(
+            "Warning provider response has no alert list",
+            error_code="invalid_alert_list",
+        )
     accepted: list[Mapping[str, Any]] = []
     for record in alerts:
         if not isinstance(record, Mapping):
-            raise WarningContractError("Warning provider response contains an invalid record")
+            raise WarningContractError(
+                "Warning provider response contains an invalid record",
+                error_code="invalid_alert_record",
+            )
         declared_scope = _published_scope(record)
         identified_scope = _identified_scope(record, jurisdiction)
         if declared_scope is None and identified_scope is None:
@@ -393,12 +463,15 @@ def alerts_for_configured_source(
         if scope == "other":
             continue
         if scope != expected_source:
-            raise WarningContractError("Warning record does not match its source request")
+            raise WarningContractError(
+                "Warning record does not match its source request",
+                error_code="source_scope_mismatch",
+            )
         accepted.append(record)
     return accepted
 
 
-def _source_snapshot(warnings: dict[str, dict[str, str]]) -> dict[str, object]:
+def _source_snapshot(warnings: dict[str, dict[str, str | None]]) -> dict[str, object]:
     ordered_warnings = [warnings[hazard_id] for hazard_id in sorted(warnings)]
     return {
         "state": "active" if ordered_warnings else "clear",
@@ -406,12 +479,15 @@ def _source_snapshot(warnings: dict[str, dict[str, str]]) -> dict[str, object]:
     }
 
 
-def _latest_issued(warnings: list[dict[str, str]]) -> str:
+def _latest_issued(warnings: list[dict[str, str | None]]) -> str:
     """Return the chronologically latest already-validated provider issue time."""
-    return max(
+    latest = max(
         warnings,
-        key=lambda warning: datetime.fromisoformat(warning["issued"].replace("Z", "+00:00")),
-    )["issued"]
+        key=lambda warning: datetime.fromisoformat(
+            str(warning["issued"]).replace("Z", "+00:00")
+        ),
+    )
+    return str(latest["issued"])
 
 
 def build_household_warning_contract(
@@ -436,7 +512,7 @@ def build_household_warning_contract(
         jurisdiction=jurisdiction,
         now=now,
     )
-    source_by_hazard: dict[str, list[dict[str, str]]] = {}
+    source_by_hazard: dict[str, list[dict[str, str | None]]] = {}
     for source_warnings in (city, district):
         for hazard_id, warning in source_warnings.items():
             source_by_hazard.setdefault(hazard_id, []).append(warning)
