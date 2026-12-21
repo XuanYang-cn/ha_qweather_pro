@@ -516,30 +516,35 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             display_state = tomorrow.get("daytime", {}).get("condition", {}).get("text", "Unknown")
 
         # 气温趋势监控 (基于今日与明日最高温对比)
-        t_max_today = self._to_f(today.get("temperatureMax", {}).get("value"), 0.0)
-        t_max_tomorrow = self._to_f(tomorrow.get("temperatureMax", {}).get("value"), 0.0)
-        diff = t_max_tomorrow - t_max_today
-        
-        if diff >= 5:
-            temp_type = "heat_surge"    # 气温剧升
-        elif diff >= 2:
-            temp_type = "warmer"        # 明显升温
-        elif diff <= -5:
-            temp_type = "cold_snap"     # 断崖式降温
-        elif diff <= -2:
-            temp_type = "colder"        # 明显降温
+        t_max_today = self._to_f((today.get("temperatureMax") or {}).get("value"))
+        t_max_tomorrow = self._to_f((tomorrow.get("temperatureMax") or {}).get("value"))
+        if t_max_today is None or t_max_tomorrow is None:
+            temp_type = "steady"        # 缺测时安全回退为平稳
         else:
-            temp_type = "steady"        # 气温平稳
+            diff = t_max_tomorrow - t_max_today
+            if diff >= 5:
+                temp_type = "heat_surge"    # 气温剧升
+            elif diff >= 2:
+                temp_type = "warmer"        # 明显升温
+            elif diff <= -5:
+                temp_type = "cold_snap"     # 断崖式降温
+            elif diff <= -2:
+                temp_type = "colder"        # 明显降温
+            else:
+                temp_type = "steady"        # 气温平稳
 
-        # 风力≥3 级视为有风（V1 scale 已是 number，保留安全转换）
-        wind_scale = int(self._to_f(now_merged.get("windScale"), 0))
-
-        if wind_scale == 0:
-            wind_status = "no_wind"
-        elif wind_scale < 3:
-            wind_status = "calm"
+        # 风力≥3 级视为有风（V1 scale 已是 number，缺测返回 None）
+        wind_scale_val = self._to_f(now_merged.get("windScale"))
+        if wind_scale_val is None:
+            wind_status = None
         else:
-            wind_status = "windy"
+            wind_scale = int(wind_scale_val)
+            if wind_scale == 0:
+                wind_status = "no_wind"
+            elif wind_scale < 3:
+                wind_status = "calm"
+            else:
+                wind_status = "windy"
 
         # 空气质量等级 (AQI Level)
         aqi_val = self._to_f(idx.get("aqi"))
@@ -557,12 +562,14 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             aqi_level = "hazardous"
 
+        current_temp_val = self._to_f(now_merged.get("temp"))
+
         # 组装逻辑包 (全部使用英文 Key)
         return {
             "period": period, 
             "tonight_text": display_state,
             "temp_change_type": temp_type,
-            "current_temp": int(self._to_f(now_merged.get("temp"), 0)),
+            "current_temp": int(current_temp_val) if current_temp_val is not None else None,
             "wind_status": wind_status, 
             "aqi_level": aqi_level, 
         }
@@ -572,7 +579,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """V1 每日预报解析 (days[] → 嵌套结构)."""
         result: list[dict] = []
         for d in data:
-            astro = d.get("astro", {})
+            astro = d.get("astro") or {}
             result.append({
                 # forecastStartTime：查询地点本地当天 00:00 的 UTC 时刻（跨时区更准）
                 "datetime": self._to_utc_iso(d.get("forecastStartTime")),
@@ -598,23 +605,25 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "moon_phase": astro.get("moonPhase"),
                     # (V1 无 moonPhaseIcon 字段，图标由前端按 moon_phase 推导)
                 },
-                # temperatureMax / temperatureMin / temperatureAvg
-                "temp_max": self._to_f(d.get("temperatureMax", {}).get("value"), 0.0),
-                "temp_min": self._to_f(d.get("temperatureMin", {}).get("value"), 0.0),
-                "temp_avg": self._to_f(d.get("temperatureAvg", {}).get("value"), 0.0),
+                # temperatureMax / temperatureMin / temperatureAvg（缺测保持 None，不以 0.0 填充）
+                "temp_max": self._to_f((d.get("temperatureMax") or {}).get("value")),
+                "temp_min": self._to_f((d.get("temperatureMin") or {}).get("value")),
+                "temp_avg": self._to_f((d.get("temperatureAvg") or {}).get("value")),
                 # uvIndexMax
                 "uv_index_max": d.get("uvIndexMax"),
                 # daytime / nighttime (时段结构同构)
-                "daytime": self._parse_daily_period(d.get("daytime", {})),
-                "nighttime": self._parse_daily_period(d.get("nighttime", {})),
+                "daytime": self._parse_daily_period(d.get("daytime") or {}),
+                "nighttime": self._parse_daily_period(d.get("nighttime") or {}),
             })
         return result
 
     def _parse_daily_period(self, seg: dict) -> dict:
         """V1 每日预报 daytime/nighttime 时段解析."""
-        cond = seg.get("condition", {})
-        wind = seg.get("wind", {})
-        precip = seg.get("precipitation", {})
+        cond = seg.get("condition") or {}
+        wind = seg.get("wind") or {}
+        wdir = wind.get("direction") or {}
+        wspeed = wind.get("speed") or {}
+        precip = seg.get("precipitation") or {}
         return {
             # forecastStartTime / forecastEndTime (时段真实边界，UTC ISO)
             "start": self._to_utc_iso(seg.get("forecastStartTime")),
@@ -624,41 +633,41 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "condition": CONDITION_MAP.get(cond.get("code"), "exceptional"),
             "icon": cond.get("icon") or cond.get("code"),
             # temperatureMax / temperatureMin (时段级温度区间)
-            "temp_max": self._to_f(seg.get("temperatureMax", {}).get("value"), 0.0),
-            "temp_min": self._to_f(seg.get("temperatureMin", {}).get("value"), 0.0),
+            "temp_max": self._to_f((seg.get("temperatureMax") or {}).get("value")),
+            "temp_min": self._to_f((seg.get("temperatureMin") or {}).get("value")),
             # wind: direction{degree, compass} / speed{value, unit} / scale
-            "wind_degree": self._to_f(wind.get("direction", {}).get("degree"), 0.0),
-            "wind_compass": wind.get("direction", {}).get("compass"),
-            "wind_speed": self._speed_kmh(wind.get("speed", {}).get("value"), 0.0),
+            "wind_degree": self._to_f(wdir.get("degree")),
+            "wind_compass": wdir.get("compass"),
+            "wind_speed": self._speed_kmh(wspeed.get("value")),
             "wind_scale": wind.get("scale"),
             # windGustMax (m/s → km/h)
-            "wind_gust_max": self._speed_kmh(seg.get("windGustMax", {}).get("value"), 0.0),
+            "wind_gust_max": self._speed_kmh((seg.get("windGustMax") or {}).get("value")),
             # precipitation: amount / probability (0~1 → %) / type (rain/snow/none)
-            "precip_amount": self._to_f(precip.get("amount", {}).get("value"), 0.0),
-            "precip_probability": self._percent(precip.get("probability"), 0.0),
+            "precip_amount": self._to_f((precip.get("amount") or {}).get("value")),
+            "precip_probability": self._percent(precip.get("probability")),
             "precip_type": precip.get("type"),
             # cloudCover / humidity (0~1 → %)
-            "cloud": self._percent(seg.get("cloudCover"), 0.0),
-            "humidity": self._percent(seg.get("humidity"), 0.0),
+            "cloud": self._percent(seg.get("cloudCover")),
+            "humidity": self._percent(seg.get("humidity")),
         }
 
     def _parse_hourly(self, data: list) -> list:
         """V1 逐小时预报解析 (hours[] → 完整字段，键名与 daily_period 约定一致)."""
         out = []
         for d in data:
-            cond = d.get("condition", {})
-            temp = d.get("temperature", {})
-            feels = d.get("feelsLike", {})
-            wind = d.get("wind", {})
-            wdir = wind.get("direction", {})
-            wspeed = wind.get("speed", {})
-            wgust = wind.get("windGust", {})
-            precip = d.get("precipitation", {})
-            amount = precip.get("amount", {})
-            intensity = precip.get("intensity", {})
-            pressure = d.get("pressure", {})
-            vis = d.get("visibility", {})
-            dew = d.get("dewPoint", {})
+            cond = d.get("condition") or {}
+            temp = d.get("temperature") or {}
+            feels = d.get("feelsLike") or {}
+            wind = d.get("wind") or {}
+            wdir = wind.get("direction") or {}
+            wspeed = wind.get("speed") or {}
+            wgust = wind.get("windGust") or {}
+            precip = d.get("precipitation") or {}
+            amount = precip.get("amount") or {}
+            intensity = precip.get("intensity") or {}
+            pressure = d.get("pressure") or {}
+            vis = d.get("visibility") or {}
+            dew = d.get("dewPoint") or {}
             out.append({
                 # forecastTime
                 "datetime": self._to_utc_iso(d.get("forecastTime")),
@@ -667,30 +676,30 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "condition": CONDITION_MAP.get(cond.get("code"), "exceptional"),
                 "icon": cond.get("code"),
                 # temperature: {value, unit}
-                "native_temperature": self._to_f(temp.get("value"), 0.0),
+                "native_temperature": self._to_f(temp.get("value")),
                 # feelsLike: {value, unit}
-                "native_apparent_temperature": self._to_f(feels.get("value"), 0.0),
+                "native_apparent_temperature": self._to_f(feels.get("value")),
                 # humidity (0~1 → %)
-                "native_humidity": self._percent(d.get("humidity"), 0.0),
+                "native_humidity": self._percent(d.get("humidity")),
                 # wind: direction{degree, compass} / speed{value, unit, scale} / windGust{value, unit}
-                "native_wind_bearing": self._to_f(wdir.get("degree"), 0.0),
+                "native_wind_bearing": self._to_f(wdir.get("degree")),
                 "wind_compass": wdir.get("compass"),
-                "native_wind_speed": self._speed_kmh(wspeed.get("value"), 0.0),
+                "native_wind_speed": self._speed_kmh(wspeed.get("value")),
                 "wind_scale": wspeed.get("scale"),
-                "native_wind_gust_speed": self._speed_kmh(wgust.get("value"), 0.0),
+                "native_wind_gust_speed": self._speed_kmh(wgust.get("value")),
                 # precipitation: amount{value,unit} / intensity{value,unit} / type / probability(0~1→%)
-                "native_precipitation": self._to_f(amount.get("value"), 0.0),
-                "precipitation_intensity": self._to_f(intensity.get("value"), 0.0),
+                "native_precipitation": self._to_f(amount.get("value")),
+                "precipitation_intensity": self._to_f(intensity.get("value")),
                 "precipitation_type": precip.get("type"),
-                "precipitation_probability": self._percent(precip.get("probability"), 0.0),
+                "precipitation_probability": self._percent(precip.get("probability")),
                 # pressure: {value, unit}
-                "native_pressure": self._to_f(pressure.get("value"), 0.0),
+                "native_pressure": self._to_f(pressure.get("value")),
                 # visibility: {value, unit} (m → km)
-                "native_visibility": self._vis_km(vis.get("value"), 0.0),
+                "native_visibility": self._vis_km(vis.get("value")),
                 # dewPoint: {value, unit}
-                "native_dew_point": self._to_f(dew.get("value"), 0.0),
+                "native_dew_point": self._to_f(dew.get("value")),
                 # cloudCover (0~1 → %) / uvIndex
-                "native_cloud_coverage": self._percent(d.get("cloudCover"), 0.0),
+                "native_cloud_coverage": self._percent(d.get("cloudCover")),
                 "uv_index": d.get("uvIndex"),
             })
         return out
