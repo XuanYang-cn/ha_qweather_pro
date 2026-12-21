@@ -370,6 +370,22 @@
       },
       "current_humidity": {
         "name": "实时湿度"
+      },
+      "daily_rain_guidance": {
+        "name": "当日降雨提示",
+        "state": {
+          "rain_expected": "预计有雨",
+          "no_rain_expected": "预计无雨",
+          "unconfirmed": "暂未确认"
+        },
+        "state_attributes": {
+          "state": {
+            "name": "提示状态"
+          },
+          "window_end": {
+            "name": "当日截止时间"
+          }
+        }
       }
     },
     "weather": {

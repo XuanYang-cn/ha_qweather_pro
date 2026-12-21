@@ -94,6 +94,17 @@ def _aqi_attributes(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _rain_guidance_attributes(data: dict[str, Any]) -> dict[str, Any]:
+    """当日降雨提示传感器属性：状态与当日截止时间."""
+    guidance = data.get("daily_rain_guidance")
+    if isinstance(guidance, dict):
+        return {
+            "state": guidance.get("state") or "unconfirmed",
+            "window_end": guidance.get("window_end"),
+        }
+    return {"state": "unconfirmed", "window_end": None}
+
+
 SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
     QWeatherSensorEntityDescription(
         key="aqi",
@@ -153,6 +164,23 @@ SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
     ),
 )
 
+EXTRA_SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
+    QWeatherSensorEntityDescription(
+        key="daily_rain_guidance",
+        translation_key="daily_rain_guidance",
+        icon="mdi:umbrella-outline",
+        value_fn=lambda data: (
+            (data.get("daily_rain_guidance") or {}).get("state") or "unconfirmed"
+        ),
+        attr_fn=_rain_guidance_attributes,
+    ),
+)
+
+ALL_SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
+    *SENSOR_DESCRIPTIONS,
+    *EXTRA_SENSOR_DESCRIPTIONS,
+)
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: QWeatherConfigEntry,
@@ -171,7 +199,7 @@ async def async_setup_entry(
         async_add_entities(
             (
                 QWeatherSensor(coordinator, subentry_id, description)
-                for description in SENSOR_DESCRIPTIONS
+                for description in ALL_SENSOR_DESCRIPTIONS
                 if description.key != "precipitation_summary" or coordinator.minutely_enabled
             ),
             config_subentry_id=subentry_id,
@@ -221,7 +249,10 @@ class QWeatherSensor(CoordinatorEntity[QWeatherUpdateCoordinator], SensorEntity)
         """从 Coordinator 获取数据."""
         if not self.coordinator.data:
             return None
-        return self.entity_description.value_fn(self.coordinator.data)
+        data = self.coordinator.data
+        if isinstance(self.coordinator, QWeatherUpdateCoordinator) and isinstance(data, dict):
+            data = self.coordinator.filter_available_data(data)
+        return self.entity_description.value_fn(data)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:

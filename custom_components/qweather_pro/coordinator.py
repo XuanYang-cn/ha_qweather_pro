@@ -26,6 +26,7 @@ from .const import (
     resolve_update_interval, LANGUAGE_MAP, LOGGER
 )
 from .condition import CONDITION_MAP
+from .rain_guidance import daily_rain_guidance
 from .warning_aggregator import (
     WarningContractError,
     WarningJurisdiction,
@@ -221,6 +222,20 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self.is_dataset_available("minutely", now_ts):
             filtered["minutely_summary"] = None
             filtered["minutely_detail"] = []
+        if "daily_rain_guidance" in filtered:
+            ref_dt = (
+                dt_util.as_local(dt_util.utc_from_timestamp(now_ts))
+                if now_ts is not None
+                else dt_util.now()
+            )
+            filtered["daily_rain_guidance"] = daily_rain_guidance(
+                filtered.get("hourly"),
+                hourly_available=self.is_dataset_available("hourly", now_ts),
+                now=ref_dt,
+                local_time_zone=ref_dt.tzinfo,
+                current_weather=filtered.get("now"),
+                current_available=now_ok,
+            )
         return filtered
 
     def _record_dataset_failure(self, category: str, res: Any) -> None:
@@ -675,12 +690,21 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else {}
         )
 
+        parsed_hourly = self._parse_hourly(hourly_list)
         snapshot = {
             "now": merged_now,
             "daily": self._parse_daily(daily_list),
-            "hourly": self._parse_hourly(hourly_list),
+            "hourly": parsed_hourly,
             "aqi": parsed_air,
             "warning": parsed_warnings,
+            "daily_rain_guidance": daily_rain_guidance(
+                parsed_hourly,
+                hourly_available=self.is_dataset_available("hourly", now_ts),
+                now=now_dt,
+                local_time_zone=now_dt.tzinfo,
+                current_weather=merged_now,
+                current_available=self.is_dataset_available("now", now_ts),
+            ),
             "indices": self._parse_indices(indices_list),
             "city": self.city_name,
             "minutely_summary": minutely_raw.get("summary") or None,

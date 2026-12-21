@@ -370,6 +370,22 @@
       },
       "current_humidity": {
         "name": "Current Humidity"
+      },
+      "daily_rain_guidance": {
+        "name": "Daily Rain Guidance",
+        "state": {
+          "rain_expected": "Rain expected",
+          "no_rain_expected": "No rain expected",
+          "unconfirmed": "Unconfirmed"
+        },
+        "state_attributes": {
+          "state": {
+            "name": "Guidance State"
+          },
+          "window_end": {
+            "name": "Window End"
+          }
+        }
       }
     },
     "weather": {
