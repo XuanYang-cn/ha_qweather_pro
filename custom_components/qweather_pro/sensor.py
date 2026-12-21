@@ -48,33 +48,45 @@ def _current_temp_attributes(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_pollutant(aqi: dict[str, Any], key: str, default_unit: str) -> str | None:
+    """格式化污染物浓度；缺测返回 None，避免拼出占位字符串."""
+    value = aqi.get(key)
+    if value is None:
+        return None
+    unit = aqi.get(f"{key}_unit") or default_unit
+    return f"{value} {unit}"
+
+
+def _aqi_attributes(data: dict[str, Any]) -> dict[str, Any]:
+    """空气质量传感器的附加属性."""
+    aqi = data.get("aqi") or {}
+    return {
+        # 基础数据
+        "aqi_value": aqi.get("aqi"),
+        "aqi_level": aqi.get("level"),
+        "primary_pollutant": aqi.get("primary"),
+        # 污染物浓度（缺测为 None，不伪造 '--' 或 'None μg/m3'）
+        "pm2p5": _format_pollutant(aqi, "pm2p5", "μg/m3"),
+        "pm10": _format_pollutant(aqi, "pm10", "μg/m3"),
+        "no2": _format_pollutant(aqi, "no2", "ppb"),
+        "so2": _format_pollutant(aqi, "so2", "ppb"),
+        "o3": _format_pollutant(aqi, "o3", "ppb"),
+        "co": _format_pollutant(aqi, "co", "ppm"),
+        # 健康建议 (V1 接口的精华字段)
+        "health_effect": aqi.get("health_effect"),
+        "health_advice": aqi.get("health_advice"),
+        # 监测站信息（无数据时为 None，不使用占位字符串）
+        "stations": aqi.get("stations"),
+    }
+
+
 SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
     QWeatherSensorEntityDescription(
         key="aqi",
         translation_key="aqi",
         icon="mdi:air-filter",
-        value_fn=lambda data: data.get("aqi", {}).get("category", "unknown"),
-        attr_fn=lambda data: {
-            # 基础数据
-            "aqi_value": (aqi := data.get("aqi", {})).get("aqi"),
-            "aqi_level": aqi.get("level"),
-            "primary_pollutant": aqi.get("primary", "none"),
-
-            # 污染物浓度（带单位；get '--' 防空值显示 None μg/m3）
-            "pm2p5": f"{aqi.get('pm2p5', '--')} {aqi.get('pm2p5_unit', 'μg/m3')}",
-            "pm10": f"{aqi.get('pm10', '--')} {aqi.get('pm10_unit', 'μg/m3')}",
-            "no2": f"{aqi.get('no2', '--')} {aqi.get('no2_unit', 'ppb')}",
-            "so2": f"{aqi.get('so2', '--')} {aqi.get('so2_unit', 'ppb')}",
-            "o3": f"{aqi.get('o3', '--')} {aqi.get('o3_unit', 'ppb')}",
-            "co": f"{aqi.get('co', '--')} {aqi.get('co_unit', 'ppm')}",
-
-            # 健康建议 (V1 接口的精华字段)
-            "health_effect": aqi.get("health_effect", "no_data_available"),
-            "health_advice": aqi.get("health_advice", "no_data_available"),
-
-            # 监测站信息
-            "stations": aqi.get("stations", "stations_info"),
-        },
+        value_fn=lambda data: (data.get("aqi") or {}).get("category") or None,
+        attr_fn=_aqi_attributes,
     ),
     QWeatherSensorEntityDescription(
         key="current_temperature",
@@ -108,7 +120,7 @@ SENSOR_DESCRIPTIONS: tuple[QWeatherSensorEntityDescription, ...] = (
         key="precipitation_summary",
         translation_key="precipitation_summary",
         icon="mdi:message-text-clock",
-        value_fn=lambda data: data.get("minutely_summary"),
+        value_fn=lambda data: data.get("minutely_summary") or None,
         attr_fn=lambda data: {
             # 时间属性 HH:mm → 浓度；单条脏数据跳过，不得炸掉整个属性构建
             (fx_time.split("T")[1] if "T" in fx_time else fx_time)[:5]: f"{item.get('precip')} mm"

@@ -438,6 +438,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "health_effect": health_info.get("effect"),
                 "health_advice": advice_info.get("generalPopulation") if isinstance(advice_info, dict) else None,
                 "health_advice_sensitive": advice_info.get("sensitivePopulation") if isinstance(advice_info, dict) else None,
+                "stations": air_raw.get("stations") or None,
             }
 
             # 污染物浓度 + 名称
@@ -464,7 +465,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "warning": parsed_warnings,
             "indices": self._parse_indices(indices_list),
             "city": self.city_name,
-            "minutely_summary": minutely_raw.get("summary", ""),
+            "minutely_summary": minutely_raw.get("summary") or None,
             "minutely_detail": minutely_raw.get("minutely", []),
             "attributions": self._collect_attributions(c),
             "weather_abstract": self._generate_smart_abstract(merged_now, daily_list, now_dt),
