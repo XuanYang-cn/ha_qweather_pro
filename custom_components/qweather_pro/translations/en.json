@@ -120,7 +120,8 @@
             "hourlysteps": "Hourly Forecast Hours (24-168)",
             "custom_ui": "Enable Custom UI Support (global)",
             "custom_more_info": "Replace native detail popup",
-            "enable_minutely": "Enable Minutely Precipitation Forecast"
+            "enable_minutely": "Enable Minutely Precipitation Forecast",
+            "enable_regional_warning": "Enable Dual-Scope City & District Warning Aggregation"
           }
         }
       },
@@ -135,7 +136,8 @@
         "too_many_requests": "Too many requests or QPM limit exceeded, please try again later",
         "server_error": "Unknown server error occurred on HeWeather (500)",
         "cannot_connect": "Unable to connect to API host, please check network or address",
-        "api_host_deprecated": "Public domain is deprecated, please use your personal API host"
+        "api_host_deprecated": "Public domain is deprecated, please use your personal API host",
+        "regional_warning_lookup_failed": "Unable to resolve parent city metadata for dual-scope warnings"
       },
       "abort": {
         "config_entry_not_loaded": "The integration is not loaded yet. Please wait a moment and try again.",
@@ -286,6 +288,9 @@
           },
           "warning_count": {
             "name": "Active Warning Count"
+          },
+          "warning_contract": {
+            "name": "Regional Warning Contract"
           }
         }
       },

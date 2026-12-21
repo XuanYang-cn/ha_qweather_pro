@@ -31,6 +31,7 @@ from .const import (
 )
 from .coordinator import QWeatherUpdateCoordinator, CACHE_STORE_VERSION
 from .services import async_setup_services
+from .warning_timeline import WARNING_TIMELINE_STORE_VERSION, warning_timeline_store_key
 
 # 本集成只能通过 UI 配置流添加，YAML 无配置项（hassfest CONFIG_SCHEMA 规范）
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -218,6 +219,12 @@ async def async_reload_entry(hass: HomeAssistant, entry: QWeatherConfigEntry) ->
         for removed_id in runtime.coordinators.keys() - current_ids:
             store = Store(hass, CACHE_STORE_VERSION, f"{DOMAIN}_cache_{removed_id}")
             await store.async_remove()
+            timeline_store = Store(
+                hass,
+                WARNING_TIMELINE_STORE_VERSION,
+                warning_timeline_store_key(removed_id),
+            )
+            await timeline_store.async_remove()
             LOGGER.debug("QWeather 已清理已删除位置的缓存: %s", removed_id)
     await hass.config_entries.async_reload(entry.entry_id)
 

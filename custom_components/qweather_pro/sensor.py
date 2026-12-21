@@ -35,6 +35,8 @@ def _warning_attributes(data: dict[str, Any]) -> dict[str, Any]:
         attrs.update(warnings[0])
     attrs["warnings"] = list(warnings)
     attrs["warning_count"] = len(warnings)
+    if isinstance(data.get("warning_contract"), dict):
+        attrs["warning_contract"] = data["warning_contract"]
     return attrs
 
 

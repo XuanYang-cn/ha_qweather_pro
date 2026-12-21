@@ -15,6 +15,7 @@ from .const import (
     CONF_LOCATION_ID,
     CONF_PRIVATE_KEY,
     CONF_PROJECT_ID,
+    CONF_WARNING_JURISDICTION,
 )
 
 # 敏感字段：凭据、私有 API Host、开发者 ID 与精确位置一律脱敏
@@ -25,6 +26,7 @@ TO_REDACT = {
     CONF_KEY_ID,
     CONF_ISS,
     CONF_LOCATION_ID,
+    CONF_WARNING_JURISDICTION,
     "host",
     "title",
     "unique_id",

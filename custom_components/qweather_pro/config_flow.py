@@ -34,11 +34,17 @@ from .const import (
     CONF_CUSTOM_UI,
     CONF_CUSTOM_MORE_INFO,
     CONF_ENABLE_MINUTELY,
+    CONF_ENABLE_REGIONAL_WARNING,
+    CONF_WARNING_JURISDICTION,
     SUBENTRY_TYPE_LOCATION,
     DEFAULT_UPDATE_INTERVAL,
     LANGUAGE_MAP,
     location_options_data,
     LOGGER,
+)
+from .warning_aggregator import (
+    WarningJurisdiction,
+    resolve_jurisdiction_from_lookup,
 )
 
 # 和风天气控制台地址（配置流多处引用，统一常量）
@@ -106,6 +112,17 @@ def _location_options_schema_fields(
     fields[probatio.Required(CONF_CUSTOM_UI, default=current.get(CONF_CUSTOM_UI, False))] = selector.BooleanSelector()
     fields[probatio.Required(CONF_CUSTOM_MORE_INFO, default=current.get(CONF_CUSTOM_MORE_INFO, False))] = selector.BooleanSelector()
     fields[probatio.Required(CONF_ENABLE_MINUTELY, default=bool(current.get(CONF_ENABLE_MINUTELY, True)))] = selector.BooleanSelector()
+    fields[
+        probatio.Optional(
+            CONF_ENABLE_REGIONAL_WARNING,
+            default=bool(
+                current.get(
+                    CONF_ENABLE_REGIONAL_WARNING,
+                    bool(current.get(CONF_WARNING_JURISDICTION)),
+                )
+            ),
+        )
+    ] = selector.BooleanSelector()
     return fields
 
 
@@ -708,6 +725,22 @@ class LocationSubentryFlow(config_entries.ConfigSubentryFlow):
             unique_id=uid,
         )
 
+    async def _async_resolve_warning_jurisdiction(
+        self, api: QWeatherAPI, coords: str
+    ) -> dict[str, str] | None:
+        """从位置坐标解析区级与上级市级预警行政区元数据."""
+        locations, errors = await _async_search_city(self.hass, api, coords)
+        if errors or not locations:
+            return None
+        city_name = str(locations[0].get("adm2") or "").strip()
+        if not city_name:
+            return None
+        city_candidates, city_errors = await _async_search_city(self.hass, api, city_name)
+        if city_errors or not city_candidates:
+            return None
+        jurisdiction = resolve_jurisdiction_from_lookup(coords, locations, city_candidates)
+        return jurisdiction.as_dict() if jurisdiction is not None else None
+
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> config_entries.SubentryFlowResult:
         """修改位置 options（位置本身不可改；改位置请删除后重新添加）."""
         entry = self._get_entry()
@@ -715,15 +748,37 @@ class LocationSubentryFlow(config_entries.ConfigSubentryFlow):
         if entry.state is not config_entries.ConfigEntryState.LOADED:
             return self.async_abort(reason="config_entry_not_loaded")
         if user_input is not None:
+            merged_input = {**subentry.data, **user_input}
+            updated_data: dict[str, Any] = {
+                **subentry.data,
+                **location_options_data(bool(entry.data.get(CONF_USE_TOKEN)), merged_input),
+            }
+            if updated_data.get(CONF_ENABLE_REGIONAL_WARNING):
+                if WarningJurisdiction.from_mapping(
+                    updated_data.get(CONF_WARNING_JURISDICTION)
+                ) is None:
+                    resolved = await self._async_resolve_warning_jurisdiction(
+                        entry.runtime_data.api, subentry.data[CONF_LOCATION_ID]
+                    )
+                    if resolved is None:
+                        return self.async_show_form(
+                            step_id="reconfigure",
+                            data_schema=probatio.Schema(
+                                _location_options_schema_fields(
+                                    bool(entry.data.get(CONF_USE_TOKEN)), merged_input
+                                )
+                            ),
+                            errors={"base": "regional_warning_lookup_failed"},
+                        )
+                    updated_data[CONF_WARNING_JURISDICTION] = resolved
+            else:
+                updated_data.pop(CONF_WARNING_JURISDICTION, None)
             # 仅更新 options 字段，位置 data 原样保留（subentry_id/实体零变化）
             return self.async_update_and_abort(
                 entry,
                 subentry,
                 **_explicit_abort_reason(self),
-                data={
-                    **subentry.data,
-                    **location_options_data(bool(entry.data.get(CONF_USE_TOKEN)), user_input),
-                },
+                data=updated_data,
             )
         return self.async_show_form(
             step_id="reconfigure",

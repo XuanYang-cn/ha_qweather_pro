@@ -38,6 +38,8 @@ CONF_DAILYSTEPS: Final = "dailysteps"
 CONF_CUSTOM_UI: Final = "custom_ui"
 CONF_CUSTOM_MORE_INFO: Final = "custom_more_info"
 CONF_ENABLE_MINUTELY: Final = "enable_minutely"
+CONF_ENABLE_REGIONAL_WARNING: Final = "enable_regional_warning"
+CONF_WARNING_JURISDICTION: Final = "warning_jurisdiction"
 
 # 位置级 options 键（v1.3.0 起下沉 location 子条目 data；父条目 options 弃用）
 LOCATION_OPTION_KEYS: Final = (
@@ -47,6 +49,8 @@ LOCATION_OPTION_KEYS: Final = (
     CONF_CUSTOM_UI,
     CONF_CUSTOM_MORE_INFO,
     CONF_ENABLE_MINUTELY,
+    CONF_ENABLE_REGIONAL_WARNING,
+    CONF_WARNING_JURISDICTION,
 )
 
 # 账号条目 data 白名单键：迁移/合并时只保留凭据，其余（位置、legacy 死键）全部剥离
@@ -69,6 +73,8 @@ def location_options_data(use_token: bool, source: Mapping[str, Any]) -> dict[st
         CONF_CUSTOM_MORE_INFO: source.get(CONF_CUSTOM_MORE_INFO, False),
         CONF_ENABLE_MINUTELY: bool(source.get(CONF_ENABLE_MINUTELY, True)),
     }
+    if CONF_ENABLE_REGIONAL_WARNING in source:
+        data[CONF_ENABLE_REGIONAL_WARNING] = bool(source[CONF_ENABLE_REGIONAL_WARNING])
     if use_token:
         data[CONF_UPDATE_INTERVAL] = source.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
     return data

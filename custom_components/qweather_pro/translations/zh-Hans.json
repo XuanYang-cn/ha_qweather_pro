@@ -120,7 +120,8 @@
             "hourlysteps": "逐小时预报小时数 (24-168)",
             "custom_ui": "启用自定义前端 UI 支持（全局）",
             "custom_more_info": "覆盖原生详情弹窗",
-            "enable_minutely": "启用分钟级降水预报"
+            "enable_minutely": "启用分钟级降水预报",
+            "enable_regional_warning": "启用市/区双源气象预警聚合"
           }
         }
       },
@@ -135,7 +136,8 @@
         "too_many_requests": "请求过于频繁或超过 QPM 限制，请稍后再试",
         "server_error": "和风天气服务器发生未知故障 (500)",
         "cannot_connect": "无法连接到 API Host，请检查网络或地址是否正确",
-        "api_host_deprecated": "公共域名已失效，请使用个人 API Host"
+        "api_host_deprecated": "公共域名已失效，请使用个人 API Host",
+        "regional_warning_lookup_failed": "无法解析上级城市信息，未能启用市/区双源预警"
       },
       "abort": {
         "config_entry_not_loaded": "集成尚未加载完成，请稍候重试。",
@@ -286,6 +288,9 @@
           },
           "warning_count": {
             "name": "生效预警数量"
+          },
+          "warning_contract": {
+            "name": "区域预警契约"
           }
         }
       },

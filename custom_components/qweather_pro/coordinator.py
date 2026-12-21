@@ -21,10 +21,21 @@ from .const import (
     DOMAIN, CONF_API_KEY, CONF_LOCATION_ID, CONF_USE_TOKEN,
     CONF_PROJECT_ID, CONF_KEY_ID, CONF_PRIVATE_KEY, CONF_ISS,
     SUGGESTION_TYPE_MAP, CONF_DAILYSTEPS, CONF_HOURLYSTEPS,
-    CONF_ENABLE_MINUTELY,
+    CONF_ENABLE_MINUTELY, CONF_ENABLE_REGIONAL_WARNING,
+    CONF_WARNING_JURISDICTION,
     resolve_update_interval, LANGUAGE_MAP, LOGGER
 )
 from .condition import CONDITION_MAP
+from .warning_aggregator import (
+    WarningContractError,
+    WarningJurisdiction,
+    build_regional_warning_contract,
+)
+from .warning_timeline import (
+    WARNING_TIMELINE_STORE_VERSION,
+    WarningTimeline,
+    warning_timeline_store_key,
+)
 
 # 各数据缓存有效期（秒）
 TTL_DAILY = 7200        # 每日预报：模型更新慢，2h 足够
@@ -103,6 +114,32 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._dataset_failures: dict[str, int] = {}
         # 缓存新鲜度元数据: {category: {"fetched_at": 时间戳, "fresh": 本轮是否成功更新}}
         self._cache_meta: dict[str, dict] = {}
+        # Layer B1: 可选的市/区双源预警聚合与 24h 时间线（未配置时回退 Layer A 单位置预警）
+        self._warning_jurisdiction: WarningJurisdiction | None = (
+            WarningJurisdiction.from_mapping(subentry.data.get(CONF_WARNING_JURISDICTION))
+            if subentry.data.get(CONF_ENABLE_REGIONAL_WARNING) is not False
+            else None
+        )
+        self._warning_timeline_store: Store | None = (
+            Store(
+                hass,
+                WARNING_TIMELINE_STORE_VERSION,
+                warning_timeline_store_key(subentry.subentry_id),
+            )
+            if self._warning_jurisdiction is not None
+            else None
+        )
+        self._warning_timeline: WarningTimeline | None = None
+        self._city_warning_coords: tuple[str, str] | None = (
+            (
+                self._warning_jurisdiction.city_longitude,
+                self._warning_jurisdiction.city_latitude,
+            )
+            if self._warning_jurisdiction is not None
+            and self._warning_jurisdiction.city_longitude is not None
+            and self._warning_jurisdiction.city_latitude is not None
+            else None
+        )
 
     def _dataset_validity_window(self, category: str) -> int | None:
         """返回指定数据域的有效期（秒）；若用户配置的轮询间隔更大，则按 2×轮询间隔兜底."""
@@ -177,6 +214,8 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 }
         if not self.is_dataset_available("warning", now_ts):
             filtered["warning"] = []
+            if "warning_contract" in filtered:
+                filtered["warning_contract"] = None
         if not self.is_dataset_available("indices", now_ts):
             filtered["indices"] = []
         if not self.is_dataset_available("minutely", now_ts):
@@ -211,8 +250,24 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return result
 
     # 持久化缓存
+    async def _async_load_warning_timeline(self) -> None:
+        """从 .storage 恢复最近 24 小时预警变化时间线."""
+        if self._warning_jurisdiction is None or self._warning_timeline_store is None:
+            return
+        try:
+            raw_timeline = await self._warning_timeline_store.async_load()
+        except Exception as err:  # noqa: BLE001 - 时间线加载失败不应阻断启动
+            LOGGER.debug("QWeather 预警时间线加载失败: %s", type(err).__name__)
+            return
+        self._warning_timeline = WarningTimeline.from_storage(
+            raw_timeline,
+            self._warning_jurisdiction.jurisdiction_key,
+            dt_util.now(),
+        )
+
     async def async_load_cache(self) -> None:
         """启动时从 .storage 恢复有效期内缓存与时间戳，丢弃已过期条目避免当新数据展示."""
+        await self._async_load_warning_timeline()
         try:
             data = await self._store.async_load()
         except Exception as err:  # noqa: BLE001 - 加载失败不应阻断启动
@@ -458,7 +513,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # 预警
         if self._should_update("warning", TTL_WARNING):
-            tasks.append(self.api.get_warning_v1(lat, lon, qweather_lang))
+            if self._warning_jurisdiction is not None:
+                tasks.append(
+                    self._async_fetch_regional_warnings(lat, lon, qweather_lang, now_dt)
+                )
+            else:
+                tasks.append(self.api.get_warning_v1(lat, lon, qweather_lang))
             task_map.append("warning")
 
         # 专业空气质量
@@ -481,6 +541,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(res, ConfigEntryAuthFailed):
                     # api 层本地认证失败（如私钥损坏）与服务端 401/403 同样上抛触发 reauth
                     raise res
+                if isinstance(res, WarningContractError):
+                    LOGGER.warning(
+                        "QWeather regional warning contract error: error_code=%s",
+                        res.error_code,
+                    )
+                    self._record_dataset_failure(category, res)
+                    continue
                 if isinstance(res, dict) and res.get("code") in ("401", "403"):
                     # API 明确返回认证/权限错误：凭据失效，进入 reauth
                     raise ConfigEntryAuthFailed(
@@ -546,8 +613,20 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         indices_list = c.get("indices", {}).get("daily", [])
         minutely_raw = c.get("minutely", {})
 
-        # 预警深度解析与非活跃记录过滤（输出字段顺序对齐 warning-alert 文档）
-        parsed_warnings = self._parse_warnings(warning_raw, now_dt)
+        # 预警深度解析与非活跃记录过滤（双源配置启用时输出 warning_contract）
+        warning_contract: dict[str, Any] | None = None
+        if self._warning_jurisdiction is not None:
+            raw_contract = c.get("warning", {}).get("_regional_contract")
+            if self.is_dataset_available("warning", now_ts) and isinstance(raw_contract, dict):
+                warning_contract = dict(raw_contract)
+                if self._warning_timeline is not None:
+                    self._warning_timeline.prune(now_dt)
+                    warning_contract["history"] = self._warning_timeline.events
+                parsed_warnings = list(warning_contract.get("effective_warnings") or [])
+            else:
+                parsed_warnings = []
+        else:
+            parsed_warnings = self._parse_warnings(warning_raw, now_dt)
 
         # 针对 V1 空气质量的深度解析逻辑
         parsed_air = {}
@@ -626,10 +705,126 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else None
             ),
         }
+        if self._warning_jurisdiction is not None:
+            snapshot["warning_contract"] = warning_contract
         if not self.is_dataset_available("minutely", now_ts):
             snapshot["minutely_summary"] = None
             snapshot["minutely_detail"] = []
         return snapshot
+
+    async def _async_resolve_city_warning_coords(self, lang: str) -> tuple[str, str]:
+        """解析并缓存上级市坐标（仅查一次，错误不记录地名或坐标）."""
+        if self._city_warning_coords is not None:
+            return self._city_warning_coords
+        assert self._warning_jurisdiction is not None
+        res = await self.api.city_lookup(self._warning_jurisdiction.city_id, lang)
+        if isinstance(res, dict) and res.get("code") in ("401", "403"):
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN,
+                translation_key="auth_failed",
+                translation_placeholders={
+                    "code": str(res.get("code")),
+                    "detail": QWeatherAPI.safe_error_detail(res),
+                },
+            ) from None
+        locations = res.get("location") if isinstance(res, dict) and res.get("code") == "200" else None
+        if not isinstance(locations, list) or not locations:
+            raise WarningContractError(
+                "Unable to resolve city warning coordinates",
+                error_code="city_lookup_failed",
+            )
+        match = next(
+            (
+                loc
+                for loc in locations
+                if isinstance(loc, dict)
+                and str(loc.get("id", "")).strip() == self._warning_jurisdiction.city_id
+            ),
+            locations[0],
+        )
+        try:
+            city_lon = f"{round(float(match['lon']), 2)}"
+            city_lat = f"{round(float(match['lat']), 2)}"
+        except (KeyError, TypeError, ValueError) as err:
+            raise WarningContractError(
+                "Invalid city warning coordinates",
+                error_code="city_lookup_failed",
+            ) from err
+        self._city_warning_coords = (city_lon, city_lat)
+        return self._city_warning_coords
+
+    async def _async_fetch_regional_warnings(
+        self,
+        lat: str,
+        lon: str,
+        lang: str,
+        now_dt: datetime,
+    ) -> dict[str, Any]:
+        """并发拉取市/区双源预警、构建原子契约并持久化 24h 时间线."""
+        assert self._warning_jurisdiction is not None
+        city_lon, city_lat = await self._async_resolve_city_warning_coords(lang)
+        city_res, district_res = await asyncio.gather(
+            self.api.get_warning_v1(city_lat, city_lon, lang),
+            self.api.get_warning_v1(lat, lon, lang),
+            return_exceptions=True,
+        )
+        for res in (city_res, district_res):
+            if isinstance(res, ConfigEntryAuthFailed):
+                raise res
+            if isinstance(res, dict) and res.get("code") in ("401", "403"):
+                raise ConfigEntryAuthFailed(
+                    translation_domain=DOMAIN,
+                    translation_key="auth_failed",
+                    translation_placeholders={
+                        "code": str(res.get("code")),
+                        "detail": QWeatherAPI.safe_error_detail(res),
+                    },
+                ) from None
+            if (
+                not isinstance(res, dict)
+                or res.get("http_status")
+                or not (res.get("code") == "200" or "metadata" in res)
+            ):
+                raise WarningContractError(
+                    "Regional warning source fetch failed",
+                    error_code="warning_fetch_failed",
+                )
+
+        city_alerts = city_res.get("alerts") if "alerts" in city_res else []
+        district_alerts = district_res.get("alerts") if "alerts" in district_res else []
+        contract = build_regional_warning_contract(
+            self._warning_jurisdiction,
+            city_alerts=city_alerts,
+            district_alerts=district_alerts,
+            now=now_dt,
+        )
+        if self._warning_timeline is None:
+            self._warning_timeline = WarningTimeline(
+                self._warning_jurisdiction.jurisdiction_key
+            )
+        timeline_changed = self._warning_timeline.observe(contract, now_dt)
+        contract["history"] = self._warning_timeline.events
+        if timeline_changed and self._warning_timeline_store is not None:
+            try:
+                await self._warning_timeline_store.async_save(
+                    self._warning_timeline.as_storage()
+                )
+            except Exception as err:  # noqa: BLE001 - 落盘失败仅记脱敏调试日志
+                LOGGER.debug("QWeather 预警时间线保存失败: %s", type(err).__name__)
+
+        attributions: list[str] = []
+        for res in (city_res, district_res):
+            meta = res.get("metadata")
+            if isinstance(meta, dict):
+                for url in meta.get("attributions", []):
+                    if url and url not in attributions:
+                        attributions.append(url)
+
+        return {
+            "metadata": {"attributions": attributions},
+            "alerts": contract["effective_warnings"],
+            "_regional_contract": contract,
+        }
 
     def _generate_smart_abstract(self, now_merged: dict, daily: list, now_dt: datetime) -> dict[str, Any]:
         """生成智能天气摘要 (显示状态/温差/风力/AQI 等级)."""
