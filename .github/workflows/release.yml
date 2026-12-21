@@ -2,9 +2,8 @@ name: Auto Release Draft
 
 on:
   push:
-    branches: [main]
-    paths:
-      - 'custom_components/**/manifest.json'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -28,17 +27,28 @@ jobs:
           COMPONENT_NAME=$(basename $(dirname $MANIFEST_FILE))
           NEW_VERSION=$(python3 -c "import json; print(json.load(open('$MANIFEST_FILE'))['version'])")
 
-          LATEST_TAG=$(git tag -l "v*" --sort=-v:refname | head -n 1)
-          if [ -z "$LATEST_TAG" ]; then
-            LATEST_TAG="v0.0.0"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            EXPECTED_TAG="v${NEW_VERSION}"
+            echo "检测到标签发布: ${GITHUB_REF_NAME} (manifest: ${EXPECTED_TAG})"
+            if [ "${GITHUB_REF_NAME}" = "${EXPECTED_TAG}" ]; then
+              IS_INCREASED="True"
+            else
+              IS_INCREASED="False"
+              echo "❌ 错误：标签 ${GITHUB_REF_NAME} 与 manifest.json 版本 ${EXPECTED_TAG} 不一致。跳过发布。"
+            fi
+          else
+            LATEST_TAG=$(git tag -l "v*" --sort=-v:refname | head -n 1)
+            if [ -z "$LATEST_TAG" ]; then
+              LATEST_TAG="v0.0.0"
+            fi
+            OLD_VERSION=${LATEST_TAG#v}
+
+            echo "检测到新版本: $NEW_VERSION"
+            echo "检测到旧版本: $OLD_VERSION"
+
+            python3 -m pip install packaging
+            IS_INCREASED=$(python3 -c "from packaging import version; print(version.parse('$NEW_VERSION') > version.parse('$OLD_VERSION'))")
           fi
-          OLD_VERSION=${LATEST_TAG#v}
-
-          echo "检测到新版本: $NEW_VERSION"
-          echo "检测到旧版本: $OLD_VERSION"
-
-          python3 -m pip install packaging
-          IS_INCREASED=$(python3 -c "from packaging import version; print(version.parse('$NEW_VERSION') > version.parse('$OLD_VERSION'))")
 
           if [ "$IS_INCREASED" = "True" ]; then
             echo "compare_result=success" >> $GITHUB_OUTPUT
@@ -92,7 +102,7 @@ jobs:
           name: v${{ steps.check.outputs.version }} - ${{ steps.check.outputs.commit_title }}
           files: |
             ${{ steps.check.outputs.comp_name }}.zip
-          draft: true
+          draft: ${{ github.ref_type != 'tag' }}
           prerelease: ${{ steps.check.outputs.is_prerelease }}
           generate_release_notes: true
           target_commitish: ${{ github.sha }}
