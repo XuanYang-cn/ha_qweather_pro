@@ -14,6 +14,7 @@ from homeassistant.helpers import (
 )
 
 from .const import DOMAIN, LOGGER
+from .coordinator import QWeatherUpdateCoordinator
 
 VALID_KEYS: frozenset[str] = frozenset(
     {
@@ -155,6 +156,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             )
 
         data = coordinator.data
+        if isinstance(coordinator, QWeatherUpdateCoordinator) and isinstance(data, dict):
+            data = coordinator.filter_available_data(data)
 
         # 按需筛选顶层数据块（schema 已保证 keys 均为合法成员；
         requested = call.data.get("keys")

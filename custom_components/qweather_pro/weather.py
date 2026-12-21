@@ -73,6 +73,11 @@ class HeFengWeather(CoordinatorEntity[QWeatherUpdateCoordinator], WeatherEntity)
             WeatherEntityFeature.FORECAST_TWICE_DAILY
         )
 
+    @property
+    def available(self) -> bool:
+        """仅在实况数据域可用时保持天气实体可用."""
+        return super().available and self.coordinator.is_dataset_available("now")
+
     # 当前天气核心数据 (映射自 coordinator.py now 字典)
     @property
     def condition(self) -> str | None:
@@ -133,6 +138,8 @@ class HeFengWeather(CoordinatorEntity[QWeatherUpdateCoordinator], WeatherEntity)
 
     async def async_forecast_daily(self) -> list[Forecast] | None:
         """每日预报 (V1 嵌套结构 → 完整 day/night 键集)."""
+        if not self.coordinator.is_dataset_available("daily"):
+            return None
         daily_data = self.coordinator.data.get("daily")
         if not daily_data:
             return None
@@ -184,6 +191,8 @@ class HeFengWeather(CoordinatorEntity[QWeatherUpdateCoordinator], WeatherEntity)
 
     async def async_forecast_hourly(self) -> list[Forecast] | None:
         """逐小时预报 (V1 hourly → HA Forecast 标准键 + 自定义键)."""
+        if not self.coordinator.is_dataset_available("hourly"):
+            return None
         hourly_data = self.coordinator.data.get("hourly")
         if not hourly_data:
             return None
@@ -213,6 +222,8 @@ class HeFengWeather(CoordinatorEntity[QWeatherUpdateCoordinator], WeatherEntity)
 
     async def async_forecast_twice_daily(self) -> list[Forecast] | None:
         """每日两次（昼夜）预报."""
+        if not self.coordinator.is_dataset_available("daily"):
+            return None
         daily_data = self.coordinator.data.get("daily")
         if not daily_data:
             return None
@@ -262,6 +273,8 @@ class HeFengWeather(CoordinatorEntity[QWeatherUpdateCoordinator], WeatherEntity)
         data = self.coordinator.data
         if not data:
             return {}
+        if isinstance(self.coordinator, QWeatherUpdateCoordinator) and isinstance(data, dict):
+            data = self.coordinator.filter_available_data(data)
 
         now = data.get("now", {})
         daily = data.get("daily", [])

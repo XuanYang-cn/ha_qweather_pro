@@ -183,6 +183,28 @@ class QWeatherSensor(CoordinatorEntity[QWeatherUpdateCoordinator], SensorEntity)
         self._attr_translation_key = description.translation_key
         self._attr_device_info = coordinator.device_info
 
+    _SENSOR_DATASETS: dict[str, tuple[str, ...]] = {
+        "aqi": ("air",),
+        "current_temperature": ("now",),
+        "current_humidity": ("now",),
+        "warning_info": ("warning",),
+        "precipitation_summary": ("minutely",),
+        "weather_summary": ("now", "daily"),
+    }
+
+    @property
+    def available(self) -> bool:
+        """按实体归属的数据域判定可用性，单端点故障仅隔离对应实体."""
+        if not super().available:
+            return False
+        datasets = self._SENSOR_DATASETS.get(self.entity_description.key, ())
+        if not datasets:
+            return True
+        return all(
+            self.coordinator.is_dataset_available(dataset)
+            for dataset in datasets
+        )
+
     @property
     def native_value(self) -> Any:
         """从 Coordinator 获取数据."""
@@ -196,7 +218,10 @@ class QWeatherSensor(CoordinatorEntity[QWeatherUpdateCoordinator], SensorEntity)
         attrs = {"attribution": ATTRIBUTION}
         if self.entity_description.attr_fn:
             try:
-                attrs.update(self.entity_description.attr_fn(self.coordinator.data))
+                data = self.coordinator.data
+                if isinstance(self.coordinator, QWeatherUpdateCoordinator) and isinstance(data, dict):
+                    data = self.coordinator.filter_available_data(data)
+                attrs.update(self.entity_description.attr_fn(data))
             except Exception:  # noqa: BLE001 - 属性构建失败不影响传感器状态本身
                 # 静默吞异常掩盖数据问题：至少留 debug 日志定位
                 LOGGER.debug(

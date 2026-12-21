@@ -33,6 +33,28 @@ TTL_INDICES = 3600      # 生活指数：官方 1h 更新，对齐频率
 TTL_MINUTELY = 900      # 分钟级降水：最耗额度，15min 一次
 TTL_WARNING = 300        # 预警：官方 5min 更新
 
+# 各数据域业务有效期（秒）：超过有效期未成功刷新则判定该域不可用
+DATASET_VALIDITY_WINDOWS: dict[str, int] = {
+    "now": 7200,        # 实况：2h
+    "daily": 43200,     # 每日预报：12h
+    "hourly": 14400,    # 逐小时预报：4h
+    "air": 10800,       # 空气质量：3h
+    "warning": 3600,    # 气象预警：1h
+    "minutely": 3600,   # 分钟级降水：1h
+    "indices": 21600,   # 生活指数：6h
+}
+
+# 各数据域连续失败容忍次数：warning 属于告警域，失败即降级不可用；其余允许 1 次瞬时抖动
+DATASET_MAX_CONSECUTIVE_FAILURES: dict[str, int] = {
+    "now": 2,
+    "daily": 2,
+    "hourly": 2,
+    "air": 2,
+    "warning": 1,
+    "minutely": 2,
+    "indices": 2,
+}
+
 # 持久化缓存存储版本（.storage/<DOMAIN>_cache_<subentry_id>）
 CACHE_STORE_VERSION = 1
 
@@ -77,8 +99,101 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "indices": {}, "warning": {}, "minutely": {}
         }
         self._last_update_times: dict[str, float] = {}
+        self._dataset_failures: dict[str, int] = {}
         # 缓存新鲜度元数据: {category: {"fetched_at": 时间戳, "fresh": 本轮是否成功更新}}
         self._cache_meta: dict[str, dict] = {}
+
+    def _dataset_validity_window(self, category: str) -> int | None:
+        """返回指定数据域的有效期（秒）；若用户配置的轮询间隔更大，则按 2×轮询间隔兜底."""
+        base_window = DATASET_VALIDITY_WINDOWS.get(category)
+        if base_window is None:
+            return None
+        interval_floor = (
+            int(self._base_interval.total_seconds() * 2)
+            if hasattr(self, "_base_interval")
+            else 0
+        )
+        return max(base_window, interval_floor)
+
+    def is_dataset_available(self, category: str, now_ts: float | None = None) -> bool:
+        """按数据域判断可用性：需存在有效期内成功记录且未达到连续失败阈值."""
+        last_ok = self._last_update_times.get(category)
+        if not last_ok:
+            return False
+        max_failures = DATASET_MAX_CONSECUTIVE_FAILURES.get(category, 2)
+        if self._dataset_failures.get(category, 0) >= max_failures:
+            return False
+        window = self._dataset_validity_window(category)
+        if window is None:
+            return True
+        current_ts = time.time() if now_ts is None else now_ts
+        return (current_ts - last_ok) <= window
+
+    def _has_any_valid_dataset(self, now_ts: float | None = None) -> bool:
+        """判断当前是否仍有任意数据域处于有效期内且未触发失败隔离."""
+        return any(
+            self.is_dataset_available(category, now_ts)
+            for category in DATASET_VALIDITY_WINDOWS
+        )
+
+    def _available_cache(self, now_ts: float) -> dict[str, Any]:
+        """构建仅含可用数据域的只读视图，内部仍保留 _cache_data 供后续恢复参考."""
+        return {
+            category: (payload if self.is_dataset_available(category, now_ts) else {})
+            for category, payload in self._cache_data.items()
+        }
+
+    def filter_available_data(
+        self, data: dict[str, Any], now_ts: float | None = None
+    ) -> dict[str, Any]:
+        """返回剔除不可用数据域后的快照副本，避免服务或实体属性读取到过期缓存."""
+        filtered = dict(data)
+        now_ok = self.is_dataset_available("now", now_ts)
+        daily_ok = self.is_dataset_available("daily", now_ts)
+        if not now_ok:
+            filtered["now"] = {}
+            filtered["update_time"] = None
+        if not daily_ok:
+            filtered["daily"] = []
+        if not now_ok:
+            filtered["weather_abstract"] = {}
+        elif not daily_ok:
+            filtered["weather_abstract"] = {
+                "display_state": filtered.get("now", {}).get("text_cn", "Loading"),
+                "status": "loading",
+            }
+        if not self.is_dataset_available("hourly", now_ts):
+            filtered["hourly"] = []
+        if not self.is_dataset_available("air", now_ts):
+            filtered["aqi"] = {}
+            if (
+                isinstance(filtered.get("weather_abstract"), dict)
+                and "aqi_level" in filtered["weather_abstract"]
+            ):
+                filtered["weather_abstract"] = {
+                    **filtered["weather_abstract"],
+                    "aqi_level": None,
+                }
+        if not self.is_dataset_available("warning", now_ts):
+            filtered["warning"] = []
+        if not self.is_dataset_available("indices", now_ts):
+            filtered["indices"] = []
+        if not self.is_dataset_available("minutely", now_ts):
+            filtered["minutely_summary"] = None
+            filtered["minutely_detail"] = []
+        return filtered
+
+    def _record_dataset_failure(self, category: str, res: Any) -> None:
+        """记录单数据域失败次数并输出脱敏调试日志."""
+        self._dataset_failures[category] = self._dataset_failures.get(category, 0) + 1
+        if isinstance(res, Exception):
+            LOGGER.debug("和风天气：端点 %s 刷新异常: %s", category, type(res).__name__)
+        else:
+            LOGGER.debug(
+                "和风天气：端点 %s 返回异常响应: code=%s",
+                category,
+                res.get("code") if isinstance(res, dict) else type(res).__name__,
+            )
 
     def _should_update(self, category: str, ttl: int) -> bool:
         """分时更新判断."""
@@ -96,7 +211,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     # 持久化缓存
     async def async_load_cache(self) -> None:
-        """启动时从 .storage 恢复缓存（含各端点时间戳），避免重启全拉。"""
+        """启动时从 .storage 恢复有效期内缓存与时间戳，丢弃已过期条目避免当新数据展示."""
         try:
             data = await self._store.async_load()
         except Exception as err:  # noqa: BLE001 - 加载失败不应阻断启动
@@ -105,11 +220,25 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not isinstance(data, dict):
             return
         cache = data.get("cache")
-        if isinstance(cache, dict):
-            self._cache_data.update(cache)
         updated_at = data.get("updated_at")
-        if isinstance(updated_at, dict):
-            self._last_update_times.update(updated_at)
+        if not isinstance(cache, dict) or not isinstance(updated_at, dict):
+            return
+
+        now_ts = time.time()
+        for category, payload in cache.items():
+            if category not in self._cache_data or not isinstance(payload, dict) or not payload:
+                continue
+            raw_ts = updated_at.get(category)
+            if not isinstance(raw_ts, (int, float)) or raw_ts <= 0:
+                continue
+            window = self._dataset_validity_window(category)
+            if window is not None and (now_ts - float(raw_ts)) > window:
+                LOGGER.debug("QWeather 跳过已过期持久化缓存: %s", category)
+                continue
+            ts = float(raw_ts)
+            self._cache_data[category] = payload
+            self._last_update_times[category] = ts
+            self._cache_meta[category] = {"fetched_at": ts, "fresh": False}
 
     async def async_save_cache(self) -> None:
         """刷新成功后把缓存与时间戳落盘，供下次重启复用。"""
@@ -353,12 +482,16 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         },
                     ) from None
                 if isinstance(res, dict) and (res.get("code") == "200" or "metadata" in res):
-                    self._cache_data[category] = res
-                    self._last_update_times[category] = now_ts
-                    self._cache_meta[category] = {"fetched_at": now_ts, "fresh": True}
-                    success_any = True
-                elif isinstance(res, Exception):
-                    LOGGER.debug("和风天气：端点 %s 刷新异常: %s", category, res)
+                    if res.get("http_status"):
+                        self._record_dataset_failure(category, res)
+                    else:
+                        self._cache_data[category] = res
+                        self._last_update_times[category] = now_ts
+                        self._dataset_failures[category] = 0
+                        self._cache_meta[category] = {"fetched_at": now_ts, "fresh": True}
+                        success_any = True
+                else:
+                    self._record_dataset_failure(category, res)
 
             if success_any:
                 if self._consecutive_failures > 0:
@@ -367,6 +500,11 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.update_interval = self._base_interval
                 # 落盘缓存（含时间戳），供下次重启复用
                 await self.async_save_cache()
+            elif self._has_any_valid_dataset(now_ts):
+                # 静默轮询下仅有单端点到期且失败，但其他数据域仍有效：保持标准轮询与局部可用性隔离
+                self._consecutive_failures = 0
+                self.update_interval = self._base_interval
+                LOGGER.debug("和风天气：本轮抓取未成功，但仍有有效数据域，保持局部降级运行")
             else:
                 # 2026.12+ 用 UpdateFailedUnreachable（失败日志降 info 级）；旧版回退 UpdateFailed
                 unreachable = getattr(uc, "UpdateFailedUnreachable", UpdateFailed)
@@ -388,7 +526,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
 
         # 数据解析 (组装返回字典)
-        c = self._cache_data
+        c = self._available_cache(now_ts)
         # 安全提取各列表（任何语言下都已定义）：daily=days，hourly=hours
         now_raw = c.get("now", {})
         daily_list = c.get("daily", {}).get("days", [])
@@ -442,10 +580,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 parsed_air[f"{code}_name"] = p.get("name")
                 parsed_air[f"{code}_fullname"] = p.get("fullName")
 
-        merged_now = self._merge_now(
-            now_raw, daily_list[0] if daily_list else None, now_dt)
+        merged_now = (
+            self._merge_now(now_raw, daily_list[0] if daily_list else None, now_dt)
+            if self.is_dataset_available("now", now_ts)
+            else {}
+        )
 
-        return {
+        snapshot = {
             "now": merged_now,
             "daily": self._parse_daily(daily_list),
             "hourly": self._parse_hourly(hourly_list),
@@ -470,14 +611,25 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 dt_util.as_local(
                     dt_util.utc_from_timestamp(now_fetched_at)
                 ).strftime("%Y-%m-%d %H:%M:%S")
-                if (now_fetched_at := self._cache_meta.get("now", {}).get("fetched_at"))
+                if self.is_dataset_available("now", now_ts)
+                and (now_fetched_at := self._cache_meta.get("now", {}).get("fetched_at"))
                 else None
             ),
         }
+        if not self.is_dataset_available("minutely", now_ts):
+            snapshot["minutely_summary"] = None
+            snapshot["minutely_detail"] = []
+        return snapshot
 
     def _generate_smart_abstract(self, now_merged: dict, daily: list, now_dt: datetime) -> dict[str, Any]:
         """生成智能天气摘要 (显示状态/温差/风力/AQI 等级)."""
-        air_raw = self._cache_data.get("air", {})
+        if not now_merged:
+            return {}
+        air_raw = (
+            self._cache_data.get("air", {})
+            if not hasattr(self, "is_dataset_available") or self.is_dataset_available("air")
+            else {}
+        )
         # 防御：indexes 可能为缺失或空数组 (V1 air 接口无监测站数据时返回 [])
         idx = (air_raw.get("indexes") or [{}])[0]
         
