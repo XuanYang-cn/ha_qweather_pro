@@ -657,6 +657,75 @@ def build_regional_warning_contract(
     }
 
 
+def _is_normalized_warning_expired(warning: Mapping[str, Any], now: datetime) -> bool:
+    """Return True when a normalized warning has a valid aware expires <= now."""
+    expires = warning.get("expires")
+    if not isinstance(expires, str) or not expires.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(expires.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        return False
+    return parsed <= now
+
+
+def reevaluate_regional_warning_contract(
+    contract: Mapping[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Re-filter expired source warnings in a cached dual-scope contract and re-select winners."""
+    if now.tzinfo is None:
+        raise ValueError("Re-evaluating a regional warning contract requires an aware clock")
+    sources_raw = contract.get("sources")
+    if not isinstance(sources_raw, Mapping):
+        return dict(contract)
+
+    filtered_sources: dict[WarningSourceLevel, dict[str, dict[str, Any]]] = {
+        "city": {},
+        "district": {},
+    }
+    for source_level in ("city", "district"):
+        src = sources_raw.get(source_level)
+        raw_warnings = src.get("warnings") if isinstance(src, Mapping) else None
+        if not isinstance(raw_warnings, list):
+            continue
+        for item in raw_warnings:
+            if not isinstance(item, Mapping):
+                continue
+            hazard_id = item.get("hazard_id")
+            if not isinstance(hazard_id, str) or not hazard_id:
+                continue
+            if _is_normalized_warning_expired(item, now):
+                continue
+            filtered_sources[source_level][hazard_id] = dict(item)
+
+    source_by_hazard: dict[str, list[dict[str, Any]]] = {}
+    for source_level in ("city", "district"):
+        for hazard_id, warning in filtered_sources[source_level].items():
+            source_by_hazard.setdefault(hazard_id, []).append(warning)
+
+    effective = [
+        _effective_warning(source_by_hazard[hazard_id])
+        for hazard_id in sorted(source_by_hazard)
+    ]
+    recent_changes = {
+        hazard_id: _latest_issued(warnings)
+        for hazard_id, warnings in source_by_hazard.items()
+    }
+    return {
+        **dict(contract),
+        "state": "active" if effective else "clear",
+        "effective_warnings": effective,
+        "sources": {
+            "city": _source_snapshot(filtered_sources["city"]),
+            "district": _source_snapshot(filtered_sources["district"]),
+        },
+        "recent_changes": recent_changes,
+    }
+
+
 def resolve_jurisdiction_from_lookup(
     coords: str,
     district_locations: list[Mapping[str, Any]],
@@ -666,6 +735,8 @@ def resolve_jurisdiction_from_lookup(
     if not district_locations or not city_locations:
         return None
     district = district_locations[0]
+    if not isinstance(district, Mapping):
+        return None
     district_id = _optional_text(district.get("id"))
     district_name = _optional_text(district.get("name"))
     city_name = _optional_text(district.get("adm2"))
@@ -677,12 +748,19 @@ def resolve_jurisdiction_from_lookup(
         (
             loc
             for loc in city_locations
-            if _optional_text(loc.get("name")) == city_name
-            and (adm1 is None or _optional_text(loc.get("adm1")) == adm1)
-            and _optional_text(loc.get("country")) == country
+            if isinstance(loc, Mapping)
+            and _same_place(_optional_text(loc.get("name")), city_name)
+            and (adm1 is None or _same_place(_optional_text(loc.get("adm1")), adm1))
+            and (
+                _optional_text(loc.get("adm2")) is None
+                or _same_place(_optional_text(loc.get("adm2")), city_name)
+            )
+            and _same_place(_optional_text(loc.get("country")), country)
         ),
-        city_locations[0],
+        None,
     )
+    if city is None:
+        return None
     city_id = _optional_text(city.get("id"))
     if not city_id:
         return None

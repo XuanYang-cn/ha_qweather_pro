@@ -39,7 +39,9 @@ from .const import (
     CONF_ENABLE_CURRENT_TEMPERATURE,
     CONF_ENABLE_REGIONAL_WARNING,
     CONF_WARNING_JURISDICTION,
+    CONF_DATASET_VALIDITY_WINDOWS,
     DATASET_POLL_INTERVAL_KEYS,
+    DATASET_VALIDITY_WINDOW_KEYS,
     SUBENTRY_TYPE_LOCATION,
     DEFAULT_UPDATE_INTERVAL,
     LANGUAGE_MAP,
@@ -146,6 +148,40 @@ def _location_options_schema_fields(
                     mode=selector.NumberSelectorMode.BOX,
                 )
             )
+    existing_windows = (
+        current.get(CONF_DATASET_VALIDITY_WINDOWS)
+        if isinstance(current.get(CONF_DATASET_VALIDITY_WINDOWS), Mapping)
+        else {}
+    )
+    for category, (form_key, _default_sec) in DATASET_VALIDITY_WINDOW_KEYS.items():
+        suggested: int | None = None
+        if form_key in current and current[form_key] is not None:
+            try:
+                val = int(current[form_key])
+            except (TypeError, ValueError):
+                val = 0
+            if val > 0:
+                suggested = max(5, val)
+        elif category in existing_windows:
+            try:
+                sec = int(existing_windows[category])
+            except (TypeError, ValueError):
+                sec = 0
+            if sec > 0:
+                suggested = max(5, sec // 60)
+        opt_key = (
+            probatio.Optional(form_key, description={"suggested_value": suggested})
+            if suggested is not None
+            else probatio.Optional(form_key)
+        )
+        fields[opt_key] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=5,
+                max=2880,
+                step=1,
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
     return fields
 
 
@@ -772,8 +808,14 @@ class LocationSubentryFlow(config_entries.ConfigSubentryFlow):
             return self.async_abort(reason="config_entry_not_loaded")
         if user_input is not None:
             merged_input = {**subentry.data, **user_input}
+            validity_form_keys = {
+                form_key for form_key, _ in DATASET_VALIDITY_WINDOW_KEYS.values()
+            }
+            base_subentry = {
+                k: v for k, v in subentry.data.items() if k not in validity_form_keys
+            }
             updated_data: dict[str, Any] = {
-                **subentry.data,
+                **base_subentry,
                 **location_options_data(bool(entry.data.get(CONF_USE_TOKEN)), merged_input),
             }
             if updated_data.get(CONF_ENABLE_REGIONAL_WARNING):

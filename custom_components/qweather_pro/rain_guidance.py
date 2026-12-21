@@ -95,18 +95,15 @@ def daily_rain_guidance(
     end = local_now.replace(hour=23, minute=59, second=59, microsecond=999999)
     window_end = end.isoformat()
 
-    valid_current = (
-        current_available
-        and isinstance(current_weather, Mapping)
-        and bool(current_weather)
-    )
-    precip = current_weather.get("precip") if valid_current else None
-    if valid_current and current_weather is not None and (
-        (_is_finite_number(precip) and precip > 0) or _has_rain_code(current_weather)
-    ):
-        return {"state": "rain_expected", "window_end": window_end}
-
     if not hourly_available or not isinstance(hourly, list):
+        return {"state": "unconfirmed", "window_end": window_end}
+
+    if (
+        not current_available
+        or not isinstance(current_weather, Mapping)
+        or not current_weather
+        or not _has_interpretable_weather_code(current_weather)
+    ):
         return {"state": "unconfirmed", "window_end": window_end}
 
     first_hour = local_now.replace(minute=0, second=0, microsecond=0)
@@ -127,25 +124,25 @@ def daily_rain_guidance(
                 malformed_hour = True
             candidates[local_time] = item
 
-    if any(_has_rain_evidence(item) for item in candidates.values()):
-        return {"state": "rain_expected", "window_end": window_end}
-
-    # Hourly forecasts typically begin at the next whole hour; valid dry current weather covers this hour.
-    if (
-        first_hour not in candidates
-        and valid_current
-        and current_weather is not None
-        and _is_finite_number(precip)
-        and precip == 0
-    ):
+    precip = current_weather.get("precip")
+    # Hourly forecasts typically begin at the next whole hour; allow fresh current weather
+    # to cover this hour ONLY when it carries a real finite observed precipitation reading.
+    if first_hour not in candidates and _is_finite_number(precip) and precip >= 0:
         candidates[first_hour] = current_weather
 
     if (
-        expected
-        and set(candidates) == expected
-        and not malformed_hour
-        and all(_has_interpretable_weather_code(item) for item in candidates.values())
+        not expected
+        or set(candidates) != expected
+        or malformed_hour
+        or not all(_has_interpretable_weather_code(item) for item in candidates.values())
     ):
-        return {"state": "no_rain_expected", "window_end": window_end}
+        return {"state": "unconfirmed", "window_end": window_end}
 
-    return {"state": "unconfirmed", "window_end": window_end}
+    if (
+        (_is_finite_number(precip) and precip > 0)
+        or _has_rain_code(current_weather)
+        or any(_has_rain_evidence(item) for item in candidates.values())
+    ):
+        return {"state": "rain_expected", "window_end": window_end}
+
+    return {"state": "no_rain_expected", "window_end": window_end}

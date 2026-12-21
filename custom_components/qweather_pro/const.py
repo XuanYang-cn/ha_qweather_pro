@@ -50,6 +50,13 @@ CONF_WARNING_POLL_INTERVAL: Final = "warning_poll_interval"
 CONF_INDICES_POLL_INTERVAL: Final = "indices_poll_interval"
 CONF_MINUTELY_POLL_INTERVAL: Final = "minutely_poll_interval"
 CONF_DATASET_VALIDITY_WINDOWS: Final = "dataset_validity_windows"
+CONF_NOW_VALIDITY_MINUTES: Final = "now_validity_minutes"
+CONF_DAILY_VALIDITY_MINUTES: Final = "daily_validity_minutes"
+CONF_HOURLY_VALIDITY_MINUTES: Final = "hourly_validity_minutes"
+CONF_AIR_VALIDITY_MINUTES: Final = "air_validity_minutes"
+CONF_WARNING_VALIDITY_MINUTES: Final = "warning_validity_minutes"
+CONF_INDICES_VALIDITY_MINUTES: Final = "indices_validity_minutes"
+CONF_MINUTELY_VALIDITY_MINUTES: Final = "minutely_validity_minutes"
 
 # 数据集级轮询间隔配置键与默认 TTL（秒）
 DATASET_POLL_INTERVAL_KEYS: Final[dict[str, tuple[str, int]]] = {
@@ -59,6 +66,17 @@ DATASET_POLL_INTERVAL_KEYS: Final[dict[str, tuple[str, int]]] = {
     "warning": (CONF_WARNING_POLL_INTERVAL, 300),
     "indices": (CONF_INDICES_POLL_INTERVAL, 3600),
     "minutely": (CONF_MINUTELY_POLL_INTERVAL, 900),
+}
+
+# 数据集级业务有效期表单键（分钟）与默认有效期（秒）
+DATASET_VALIDITY_WINDOW_KEYS: Final[dict[str, tuple[str, int]]] = {
+    "now": (CONF_NOW_VALIDITY_MINUTES, 7200),
+    "daily": (CONF_DAILY_VALIDITY_MINUTES, 43200),
+    "hourly": (CONF_HOURLY_VALIDITY_MINUTES, 14400),
+    "air": (CONF_AIR_VALIDITY_MINUTES, 10800),
+    "warning": (CONF_WARNING_VALIDITY_MINUTES, 3600),
+    "indices": (CONF_INDICES_VALIDITY_MINUTES, 21600),
+    "minutely": (CONF_MINUTELY_VALIDITY_MINUTES, 3600),
 }
 
 # 位置级 options 键（v1.3.0 起下沉 location 子条目 data；父条目 options 弃用）
@@ -120,8 +138,25 @@ def location_options_data(use_token: bool, source: Mapping[str, Any]) -> dict[st
                     continue
                 if minutes > 0:
                     data[conf_key] = minutes
+    validity_windows: dict[str, int] = {}
     if isinstance(source.get(CONF_DATASET_VALIDITY_WINDOWS), Mapping):
-        data[CONF_DATASET_VALIDITY_WINDOWS] = dict(source[CONF_DATASET_VALIDITY_WINDOWS])
+        for cat, raw_sec in source[CONF_DATASET_VALIDITY_WINDOWS].items():
+            try:
+                sec = int(raw_sec)
+            except (TypeError, ValueError):
+                continue
+            if sec > 0:
+                validity_windows[str(cat)] = sec
+    for cat, (form_key, _default_sec) in DATASET_VALIDITY_WINDOW_KEYS.items():
+        if form_key in source and source[form_key] is not None:
+            try:
+                minutes = int(source[form_key])
+            except (TypeError, ValueError):
+                continue
+            if minutes > 0:
+                validity_windows[cat] = minutes * 60
+    if validity_windows:
+        data[CONF_DATASET_VALIDITY_WINDOWS] = validity_windows
     return data
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import time
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ try:
     from homeassistant.const import CONF_HOST
     from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+    from custom_components.qweather_pro import QWeatherRuntimeData
     from custom_components.qweather_pro.api import QWeatherAPI
     from custom_components.qweather_pro.const import (
         CONF_API_KEY,
@@ -21,8 +23,10 @@ try:
         CONF_ENABLE_REGIONAL_WARNING,
         CONF_HOURLYSTEPS,
         CONF_LOCATION_ID,
+        CONF_UPDATE_INTERVAL,
         CONF_USE_TOKEN,
         CONF_WARNING_JURISDICTION,
+        CONF_WARNING_POLL_INTERVAL,
         DOMAIN,
         SUBENTRY_TYPE_LOCATION,
     )
@@ -38,6 +42,7 @@ try:
         _identified_scope,
         alerts_for_configured_source,
         build_regional_warning_contract,
+        resolve_jurisdiction_from_lookup,
     )
     from custom_components.qweather_pro.warning_timeline import WarningTimeline
     from custom_components.qweather_pro.weather import (
@@ -742,4 +747,490 @@ async def test_unconfigured_falls_back_to_layer_a_and_fetch_failure_isolates_war
     )
     assert sensor_dual.available is False
     assert coord_dual.is_dataset_available("now") is True
+
+
+async def test_diagnostics_with_populated_runtime_data_redacts_location_and_warning_content(hass):
+    """P0 #1: Populated runtime diagnostics uses a safe allowlist and leaks no location or warning text."""
+    api = _make_base_api()
+    api.get_air_v1 = AsyncMock(
+        return_value={
+            "metadata": {},
+            "indexes": [{"aqi": 35, "category": "Good", "level": "1"}],
+            "stations": [{"id": "ST1", "name": "SecretStationAlpha"}],
+        }
+    )
+    secret_sender = "Unique Regional Observatory 777"
+    secret_title = "Severe Cyclone Red Alert Title 888"
+    secret_text = "Confidential detailed storm impact narrative 999."
+    secret_instruction = "Stay indoors away from windows 666."
+    district_alert = _alert(
+        color={"code": "red"},
+        senderName=secret_sender,
+        headline=secret_title,
+        description=secret_text,
+        instruction=secret_instruction,
+        issuedTime="2026-08-16T10:00:00+00:00",
+        expireTime="2099-08-16T18:00:00+00:00",
+    )
+    api.get_warning_v1 = AsyncMock(
+        return_value={"metadata": {}, "alerts": [district_alert]}
+    )
+
+    private_host = "private-diag-check.qweatherapi.com"
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title=private_host,
+        unique_id=private_host,
+        data={CONF_USE_TOKEN: True, CONF_HOST: private_host},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": JURISDICTION.district_name,
+                "unique_id": "qw_120.15_30.25",
+                "data": {
+                    CONF_LOCATION_ID: "120.15,30.25",
+                    CONF_WARNING_JURISDICTION: {
+                        **JURISDICTION.as_dict(),
+                        "city_longitude": "120.2",
+                        "city_latitude": "30.3",
+                    },
+                },
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    sub = entry.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    coord = QWeatherUpdateCoordinator(hass, entry, sub, api, "2.0.3.1")
+    coord._store.async_save = AsyncMock()
+    coord._warning_timeline_store.async_save = AsyncMock()
+    entry.runtime_data = QWeatherRuntimeData(api=api, coordinators={sub.subentry_id: coord})
+
+    await coord.async_refresh()
+    assert coord.last_update_success is True
+    assert coord.data["warning_contract"]["state"] == "active"
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    loc_summary = diag["locations"][sub.subentry_id]
+    assert loc_summary["now"]["temp"] == 24.0
+    assert loc_summary["now"]["condition"] == "sunny"
+    assert loc_summary["aqi_value"] == 35
+    assert loc_summary["aqi_level"] == "1"
+    assert loc_summary["warning_count"] == 1
+    assert loc_summary["warning_contract_state"] == "active"
+    assert loc_summary["warning_error_code"] is None
+    assert loc_summary["rain_guidance_state"] == "unconfirmed"
+    assert loc_summary["dataset_availability"]["warning"] is True
+    assert "now" in loc_summary["cache_freshness"]
+
+    serialized = json.dumps(diag, ensure_ascii=False)
+    for forbidden in (
+        JURISDICTION.city_name,
+        JURISDICTION.district_name,
+        JURISDICTION.label,
+        secret_sender,
+        secret_title,
+        secret_text,
+        secret_instruction,
+        "SecretStationAlpha",
+        private_host,
+        "120.15",
+        "30.25",
+        "120.2",
+        "30.3",
+    ):
+        assert forbidden not in serialized
+
+    # Contract error exposes safe error_code only, still leaking nothing sensitive
+    coord._last_update_times["warning"] = time.time() - 1000
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {}})
+    await coord.async_refresh()
+    diag_err = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag_err["locations"][sub.subentry_id]["warning_error_code"] == "invalid_alert_list"
+    assert diag_err["locations"][sub.subentry_id]["dataset_availability"]["warning"] is False
+
+
+async def test_regional_warning_missing_or_non_list_alerts_raises_unless_zero_result(hass):
+    """P1 #1: Missing/non-list alerts raise invalid_alert_list; explicit zeroResult=True is []."""
+    api = _make_base_api()
+    active_alert = _alert(
+        color={"code": "yellow"},
+        issuedTime="2026-08-16T09:00:00+00:00",
+        expireTime="2099-08-16T18:00:00+00:00",
+    )
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {}, "alerts": [active_alert]})
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USE_TOKEN: True, CONF_HOST: "mockhost.qweatherapi.com"},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": "North District",
+                "unique_id": "qw_120.15_30.25",
+                "data": {
+                    CONF_LOCATION_ID: "120.15,30.25",
+                    CONF_WARNING_JURISDICTION: {
+                        **JURISDICTION.as_dict(),
+                        "city_longitude": "120.2",
+                        "city_latitude": "30.3",
+                    },
+                },
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    sub = entry.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    coord = QWeatherUpdateCoordinator(hass, entry, sub, api, "2.0.3.1")
+    coord._store.async_save = AsyncMock()
+    coord._warning_timeline_store.async_save = AsyncMock()
+
+    await coord.async_refresh()
+    assert len(coord.data["warning"]) == 1
+    initial_events = list(coord._warning_timeline.events)
+    assert all(ev["action"] == "issued" for ev in initial_events)
+
+    # Missing 'alerts' without metadata.zeroResult=True -> fail closed, no false cleared event
+    stale_ts = time.time() - 1000
+    coord._last_update_times["warning"] = stale_ts
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {}})
+    await coord.async_refresh()
+    assert coord._last_update_times["warning"] == stale_ts
+    assert coord._last_warning_error_code == "invalid_alert_list"
+    assert coord.is_dataset_available("warning") is False
+    assert [ev["action"] for ev in coord._warning_timeline.events] == [
+        ev["action"] for ev in initial_events
+    ]
+
+    # Non-list 'alerts' -> fail closed
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {}, "alerts": "corrupted"})
+    await coord.async_refresh()
+    assert coord._last_update_times["warning"] == stale_ts
+    assert coord._last_warning_error_code == "invalid_alert_list"
+
+    # Explicit metadata.zeroResult=True with omitted alerts -> valid empty alert list
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {"zeroResult": True}})
+    await coord.async_refresh()
+    assert coord.is_dataset_available("warning") is True
+    assert coord._last_warning_error_code is None
+    assert coord.data["warning_contract"]["state"] == "clear"
+    assert coord.data["warning"] == []
+    assert any(ev["action"] == "cleared" for ev in coord._warning_timeline.events)
+
+
+async def test_persisted_warning_cache_validates_mode_and_jurisdiction(hass):
+    """P1 #2: Persisted warning cache is discarded when mode or jurisdiction does not match."""
+    api = _make_base_api()
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {}, "alerts": []})
+    now_ts = time.time()
+
+    regional_entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USE_TOKEN: True, CONF_HOST: "mockhost.qweatherapi.com"},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": "North District",
+                "unique_id": "qw_120.15_30.25",
+                "data": {
+                    CONF_LOCATION_ID: "120.15,30.25",
+                    CONF_WARNING_JURISDICTION: {
+                        **JURISDICTION.as_dict(),
+                        "city_longitude": "120.2",
+                        "city_latitude": "30.3",
+                    },
+                },
+            }
+        ],
+    )
+    regional_entry.add_to_hass(hass)
+    sub_reg = regional_entry.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    coord_reg = QWeatherUpdateCoordinator(hass, regional_entry, sub_reg, api, "2.0.3.1")
+    coord_reg._warning_timeline_store.async_load = AsyncMock(return_value=None)
+    coord_reg._warning_timeline_store.async_save = AsyncMock()
+    saved_payloads: list[dict] = []
+    coord_reg._store.async_save = AsyncMock(side_effect=lambda p: saved_payloads.append(p))
+
+    # Mismatch: persisted single-mode cache loaded into regional coordinator
+    coord_reg._store.async_load = AsyncMock(
+        return_value={
+            "warning_mode": "single",
+            "warning_jurisdiction_key": None,
+            "cache": {
+                "daily": {"metadata": {}, "days": []},
+                "warning": {"metadata": {}, "alerts": [{"headline": "Single Alert"}]},
+            },
+            "updated_at": {
+                "daily": now_ts - 60,
+                "warning": now_ts - 60,
+            },
+        }
+    )
+    await coord_reg.async_load_cache()
+    assert coord_reg._cache_data["warning"] == {}
+    assert "warning" not in coord_reg._last_update_times
+    assert "warning" not in coord_reg._cache_meta
+    assert coord_reg.is_dataset_available("daily") is True
+
+    # First refresh fetches dual-scope warnings immediately and saves mode + jurisdiction key
+    await coord_reg.async_refresh()
+    assert api.get_warning_v1.call_count == 2
+    assert saved_payloads[-1]["warning_mode"] == "regional"
+    assert saved_payloads[-1]["warning_jurisdiction_key"] == JURISDICTION.jurisdiction_key
+
+    # Mismatch: different jurisdiction key discards warning cache
+    coord_other = QWeatherUpdateCoordinator(hass, regional_entry, sub_reg, api, "2.0.3.1")
+    coord_other._warning_timeline_store.async_load = AsyncMock(return_value=None)
+    coord_other._store.async_load = AsyncMock(
+        return_value={
+            "warning_mode": "regional",
+            "warning_jurisdiction_key": "999999999:888888888",
+            "cache": {
+                "warning": {
+                    "metadata": {},
+                    "alerts": [],
+                    "_regional_contract": {"state": "clear", "effective_warnings": []},
+                }
+            },
+            "updated_at": {"warning": now_ts - 30},
+        }
+    )
+    await coord_other.async_load_cache()
+    assert coord_other._cache_data["warning"] == {}
+    assert "warning" not in coord_other._last_update_times
+
+    # Match: same mode and jurisdiction key keeps persisted warning cache
+    coord_match = QWeatherUpdateCoordinator(hass, regional_entry, sub_reg, api, "2.0.3.1")
+    coord_match._warning_timeline_store.async_load = AsyncMock(return_value=None)
+    coord_match._store.async_load = AsyncMock(
+        return_value={
+            "warning_mode": "regional",
+            "warning_jurisdiction_key": JURISDICTION.jurisdiction_key,
+            "cache": {
+                "warning": {
+                    "metadata": {},
+                    "alerts": [],
+                    "_regional_contract": {
+                        "state": "clear",
+                        "effective_warnings": [],
+                        "sources": {
+                            "city": {"state": "clear", "warnings": []},
+                            "district": {"state": "clear", "warnings": []},
+                        },
+                    },
+                }
+            },
+            "updated_at": {"warning": now_ts - 30},
+        }
+    )
+    await coord_match.async_load_cache()
+    assert coord_match.is_dataset_available("warning") is True
+    assert "warning" in coord_match._last_update_times
+
+
+async def test_cached_dual_scope_contract_expires_warnings_between_warning_polls(hass):
+    """P1 #3: Alert expiring between warning polls is pruned on an intervening now refresh."""
+    api = _make_base_api()
+    t0 = datetime(2026, 8, 16, 12, 0, tzinfo=UTC)
+    t1 = datetime(2026, 8, 16, 12, 15, tzinfo=UTC)
+    t2 = datetime(2026, 8, 16, 14, 5, tzinfo=UTC)
+
+    city_yellow = _alert(
+        color={"code": "yellow"},
+        senderName="Metro City Observatory",
+        headline="High Wind Yellow Warning",
+        issuedTime="2026-08-16T09:00:00+00:00",
+        expireTime="2026-08-16T14:00:00+00:00",
+    )
+    district_orange_short = _alert(
+        color={"code": "orange"},
+        senderName="North District Observatory",
+        headline="High Wind Orange Warning",
+        issuedTime="2026-08-16T10:00:00+00:00",
+        expireTime="2026-08-16T12:10:00+00:00",
+    )
+
+    async def _warning_v1(lat, lon, lang):
+        if (lon, lat) == ("120.2", "30.3"):
+            return {"metadata": {}, "alerts": [city_yellow]}
+        return {"metadata": {}, "alerts": [district_orange_short]}
+
+    api.get_warning_v1 = AsyncMock(side_effect=_warning_v1)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USE_TOKEN: True, CONF_HOST: "mockhost.qweatherapi.com"},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": "North District",
+                "unique_id": "qw_120.15_30.25",
+                "data": {
+                    CONF_LOCATION_ID: "120.15,30.25",
+                    CONF_UPDATE_INTERVAL: 15,
+                    CONF_WARNING_POLL_INTERVAL: 180,  # 3h poll to keep cached contract across t1/t2
+                    CONF_WARNING_JURISDICTION: {
+                        **JURISDICTION.as_dict(),
+                        "city_longitude": "120.2",
+                        "city_latitude": "30.3",
+                    },
+                },
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    sub = entry.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    coord = QWeatherUpdateCoordinator(hass, entry, sub, api, "2.0.3.1")
+    coord._store.async_save = AsyncMock()
+    coord._warning_timeline_store.async_save = AsyncMock()
+
+    with (
+        patch("custom_components.qweather_pro.coordinator.dt_util.now", return_value=t0),
+        patch("custom_components.qweather_pro.coordinator.time.time", return_value=t0.timestamp()),
+    ):
+        await coord.async_refresh()
+    assert api.get_warning_v1.call_count == 2
+    assert coord.data["warning"][0]["level"] == "orange"
+    assert coord.data["warning"][0]["source_level"] == "district"
+    assert coord.data["warning"][0]["source_count"] == 2
+
+    # Intervening now refresh at t1 (12:15): district orange expired at 12:10, city yellow wins!
+    with (
+        patch("custom_components.qweather_pro.coordinator.dt_util.now", return_value=t1),
+        patch("custom_components.qweather_pro.coordinator.time.time", return_value=t1.timestamp()),
+    ):
+        await coord.async_refresh()
+    assert api.get_warning_v1.call_count == 2  # warning was NOT re-polled
+    assert coord.data["warning_contract"]["state"] == "active"
+    assert len(coord.data["warning"]) == 1
+    assert coord.data["warning"][0]["level"] == "yellow"
+    assert coord.data["warning"][0]["source_level"] == "city"
+    assert coord.data["warning"][0]["source_count"] == 1
+    assert coord.data["warning_contract"]["sources"]["district"]["state"] == "clear"
+    assert coord.data["warning_contract"]["sources"]["city"]["state"] == "active"
+
+    # Intervening now refresh at t2 (14:05): city yellow also expired -> state flips to clear!
+    with (
+        patch("custom_components.qweather_pro.coordinator.dt_util.now", return_value=t2),
+        patch("custom_components.qweather_pro.coordinator.time.time", return_value=t2.timestamp()),
+    ):
+        await coord.async_refresh()
+    assert api.get_warning_v1.call_count == 2
+    assert coord.data["warning_contract"]["state"] == "clear"
+    assert coord.data["warning_contract"]["effective_warnings"] == []
+    assert coord.data["warning"] == []
+
+
+async def test_city_lookup_rejects_unmatched_candidates_without_fallback(hass):
+    """P1 #4: Neither config flow nor coordinator falls back to candidates[0] on city lookup mismatch."""
+    district_locs = [
+        {
+            "id": JURISDICTION.district_id,
+            "name": JURISDICTION.district_name,
+            "lon": "120.15",
+            "lat": "30.25",
+            "adm1": "TestProvince",
+            "adm2": JURISDICTION.city_name,
+            "country": JURISDICTION.country,
+        }
+    ]
+    wrong_city_locs = [
+        {
+            "id": "101880100",
+            "name": JURISDICTION.city_name,
+            "lon": "110.00",
+            "lat": "25.00",
+            "adm1": "OtherProvince",  # adm1 mismatch!
+            "adm2": JURISDICTION.city_name,
+            "country": JURISDICTION.country,
+        }
+    ]
+    assert resolve_jurisdiction_from_lookup("120.15,30.25", district_locs, wrong_city_locs) is None
+
+    # Config flow fails closed with regional_warning_lookup_failed
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USE_TOKEN: False, CONF_HOST: "mockhost.qweatherapi.com", CONF_API_KEY: "k"},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": "North District",
+                "unique_id": "qw_120.15_30.25",
+                "data": {CONF_LOCATION_ID: "120.15,30.25"},
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    sub = entry.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    api_cf = QWeatherAPI(MagicMock(), api_key="k")
+    entry.runtime_data = SimpleNamespace(api=api_cf, coordinators={})
+
+    with patch.object(
+        QWeatherAPI,
+        "city_lookup",
+        new=AsyncMock(
+            side_effect=[
+                {"code": "200", "location": district_locs},
+                {"code": "200", "location": wrong_city_locs},
+            ]
+        ),
+    ):
+        init = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, "location"),
+            context={"source": SOURCE_RECONFIGURE, "subentry_id": sub.subentry_id},
+        )
+        res = await hass.config_entries.subentries.async_configure(
+            init["flow_id"],
+            {
+                CONF_DAILYSTEPS: "7",
+                CONF_HOURLYSTEPS: "24",
+                CONF_ENABLE_REGIONAL_WARNING: True,
+            },
+        )
+    assert res["type"] == "form"
+    assert res["errors"] == {"base": "regional_warning_lookup_failed"}
+    assert CONF_WARNING_JURISDICTION not in sub.data
+
+    # Coordinator fails closed with WarningContractError(error_code="city_lookup_failed")
+    api_coord = _make_base_api()
+    api_coord.city_lookup = AsyncMock(
+        return_value={
+            "code": "200",
+            "location": [
+                {
+                    "id": "999999999",  # does NOT match JURISDICTION.city_id
+                    "name": "WrongCity",
+                    "lon": "110.00",
+                    "lat": "25.00",
+                }
+            ],
+        }
+    )
+    api_coord.get_warning_v1 = AsyncMock(return_value={"metadata": {}, "alerts": []})
+    entry_coord = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USE_TOKEN: True, CONF_HOST: "mockhost.qweatherapi.com"},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": "North District",
+                "unique_id": "qw_120.15_30.25",
+                "data": {
+                    CONF_LOCATION_ID: "120.15,30.25",
+                    CONF_WARNING_JURISDICTION: JURISDICTION.as_dict(),  # no cached city coords
+                },
+            }
+        ],
+    )
+    entry_coord.add_to_hass(hass)
+    sub_coord = entry_coord.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    coord = QWeatherUpdateCoordinator(hass, entry_coord, sub_coord, api_coord, "2.0.3.1")
+    coord._store.async_save = AsyncMock()
+    coord._warning_timeline_store.async_save = AsyncMock()
+
+    await coord.async_refresh()
+    assert coord.is_dataset_available("warning") is False
+    assert coord._last_warning_error_code == "city_lookup_failed"
+    assert api_coord.get_warning_v1.call_count == 0
+
 

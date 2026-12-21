@@ -130,7 +130,14 @@
             "air_poll_interval": "Air Quality Polling Interval (minutes)",
             "warning_poll_interval": "Weather Warnings Polling Interval (minutes)",
             "indices_poll_interval": "Life Indices Polling Interval (minutes)",
-            "minutely_poll_interval": "Minutely Precipitation Polling Interval (minutes)"
+            "minutely_poll_interval": "Minutely Precipitation Polling Interval (minutes)",
+            "now_validity_minutes": "Current Weather Validity Window (minutes)",
+            "daily_validity_minutes": "Daily Forecast Validity Window (minutes)",
+            "hourly_validity_minutes": "Hourly Forecast Validity Window (minutes)",
+            "air_validity_minutes": "Air Quality Validity Window (minutes)",
+            "warning_validity_minutes": "Weather Warnings Validity Window (minutes)",
+            "indices_validity_minutes": "Life Indices Validity Window (minutes)",
+            "minutely_validity_minutes": "Minutely Precipitation Validity Window (minutes)"
           }
         }
       },

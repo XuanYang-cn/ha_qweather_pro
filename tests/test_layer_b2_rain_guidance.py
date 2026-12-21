@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -60,11 +60,50 @@ def _dry_now(**overrides):
     return now_data
 
 
-def test_current_weather_rain_triggers_rain_expected_even_if_hourly_unavailable():
-    """Current precip > 0 or rain icon/condition immediately reports rain_expected."""
+def test_current_weather_rain_requires_hourly_availability_and_full_coverage():
+    """P1 #5: Rainy current weather still returns unconfirmed if hourly is unavailable or incomplete."""
+    # Hourly unavailable -> always unconfirmed even with rainy current weather
+    assert (
+        daily_rain_guidance(
+            [],
+            hourly_available=False,
+            now=NOW,
+            local_time_zone=LOCAL_TZ,
+            current_weather=_dry_now(precip=0.4),
+            current_available=True,
+        )["state"]
+        == "unconfirmed"
+    )
+    assert (
+        daily_rain_guidance(
+            [],
+            hourly_available=False,
+            now=NOW,
+            local_time_zone=LOCAL_TZ,
+            current_weather=_dry_now(icon="305", condition="cloudy"),
+            current_available=True,
+        )["state"]
+        == "unconfirmed"
+    )
+
+    # Missing remaining hour bucket (22:00) -> unconfirmed even if now is rainy
+    assert (
+        daily_rain_guidance(
+            [_dry_hour(21), _dry_hour(23)],
+            hourly_available=True,
+            now=NOW,
+            local_time_zone=LOCAL_TZ,
+            current_weather=_dry_now(precip=0.4),
+            current_available=True,
+        )["state"]
+        == "unconfirmed"
+    )
+
+    # Once hourly is available with complete remaining coverage, rainy current weather reports rain_expected
+    hourly = [_dry_hour(21), _dry_hour(22), _dry_hour(23)]
     by_precip = daily_rain_guidance(
-        [],
-        hourly_available=False,
+        hourly,
+        hourly_available=True,
         now=NOW,
         local_time_zone=LOCAL_TZ,
         current_weather=_dry_now(precip=0.4),
@@ -74,8 +113,8 @@ def test_current_weather_rain_triggers_rain_expected_even_if_hourly_unavailable(
     assert by_precip["window_end"] == "2026-08-16T23:59:59.999999+08:00"
 
     by_icon = daily_rain_guidance(
-        [],
-        hourly_available=False,
+        hourly,
+        hourly_available=True,
         now=NOW,
         local_time_zone=LOCAL_TZ,
         current_weather=_dry_now(icon="305", condition="cloudy"),
@@ -84,8 +123,8 @@ def test_current_weather_rain_triggers_rain_expected_even_if_hourly_unavailable(
     assert by_icon["state"] == "rain_expected"
 
     by_condition = daily_rain_guidance(
-        [],
-        hourly_available=False,
+        hourly,
+        hourly_available=True,
         now=NOW,
         local_time_zone=LOCAL_TZ,
         current_weather=_dry_now(icon="100", condition="lightning-rainy"),
@@ -132,15 +171,26 @@ def test_no_rain_expected_requires_complete_interpretable_coverage():
     assert result["state"] == "no_rain_expected"
     assert result["window_end"] == "2026-08-16T23:59:59.999999+08:00"
 
-    # Full hourly coverage including 20:00 works even if current_weather is unavailable
+    # Full hourly coverage including 20:00 with unavailable current_weather -> unconfirmed (P1 #5)
     full_hourly = [_dry_hour(20), _dry_hour(21), _dry_hour(22), _dry_hour(23)]
-    result_full = daily_rain_guidance(
+    result_no_now = daily_rain_guidance(
         full_hourly,
         hourly_available=True,
         now=NOW,
         local_time_zone=LOCAL_TZ,
         current_weather={},
         current_available=False,
+    )
+    assert result_no_now["state"] == "unconfirmed"
+
+    # Full hourly coverage + available dry current_weather -> no_rain_expected
+    result_full = daily_rain_guidance(
+        full_hourly,
+        hourly_available=True,
+        now=NOW,
+        local_time_zone=LOCAL_TZ,
+        current_weather=_dry_now(),
+        current_available=True,
     )
     assert result_full["state"] == "no_rain_expected"
 
@@ -208,6 +258,32 @@ def test_conservative_unconfirmed_on_gaps_malformed_unknown_codes_or_unavailabil
             local_time_zone=LOCAL_TZ,
             current_weather=_dry_now(),
             current_available=True,
+        )["state"]
+        == "unconfirmed"
+    )
+
+    # Missing now.precip causes current-hour fallback to return unconfirmed
+    assert (
+        daily_rain_guidance(
+            [_dry_hour(21), _dry_hour(22), _dry_hour(23)],
+            hourly_available=True,
+            now=NOW,
+            local_time_zone=LOCAL_TZ,
+            current_weather=_dry_now(precip=None),
+            current_available=True,
+        )["state"]
+        == "unconfirmed"
+    )
+
+    # Unavailable now returns unconfirmed even when hourly has full coverage with rain evidence
+    assert (
+        daily_rain_guidance(
+            [_dry_hour(20), _dry_hour(21, precipitation_probability=80), _dry_hour(22), _dry_hour(23)],
+            hourly_available=True,
+            now=NOW,
+            local_time_zone=LOCAL_TZ,
+            current_weather={},
+            current_available=False,
         )["state"]
         == "unconfirmed"
     )
@@ -283,7 +359,7 @@ async def test_daily_rain_guidance_sensor_stays_available_with_unconfirmed_when_
     assert attrs["state"] == "unconfirmed"
     assert isinstance(attrs["window_end"], str) and "23:59:59" in attrs["window_end"]
 
-    # When current weather turns rainy even without hourly, sensor reports rain_expected
+    # When current weather turns rainy while hourly is STILL unavailable, sensor remains unconfirmed (P1 #5)
     api.get_weather_now = AsyncMock(
         return_value={
             "metadata": {},
@@ -293,8 +369,110 @@ async def test_daily_rain_guidance_sensor_stays_available_with_unconfirmed_when_
             "precipitation": {"amount": {"value": 1.2}},
         }
     )
+    coord._last_update_times["now"] = time.time() - 100000
     coord._last_update_times["hourly"] = time.time() - 100000
     await coord.async_refresh()
     assert sensor.available is True
-    assert sensor.native_value == "rain_expected"
-    assert sensor.extra_state_attributes["state"] == "rain_expected"
+    assert sensor.native_value == "unconfirmed"
+    assert sensor.extra_state_attributes["state"] == "unconfirmed"
+
+    # Once hourly recovers with complete remaining coverage for today, rainy now reports rain_expected
+    raw_hours = [
+        {
+            "forecastTime": datetime(2026, 8, 16, h, 0, tzinfo=LOCAL_TZ)
+            .astimezone(timezone.utc)
+            .isoformat(),
+            "condition": {"text": "Cloudy", "code": "101"},
+            "temperature": {"value": 22},
+            "humidity": 0.6,
+            "precipitation": {"amount": {"value": 0}, "probability": 0.1},
+        }
+        for h in (21, 22, 23)
+    ]
+    api.get_hourly = AsyncMock(return_value={"metadata": {}, "hours": raw_hours})
+    coord._last_update_times["hourly"] = time.time() - 100000
+    with patch("custom_components.qweather_pro.coordinator.dt_util.now", return_value=NOW):
+        await coord.async_refresh()
+        assert sensor.available is True
+        assert sensor.native_value == "rain_expected"
+        assert sensor.extra_state_attributes["state"] == "rain_expected"
+
+
+async def test_missing_now_precipitation_never_defaults_to_dry_for_rain_guidance(hass):
+    """P1 #6: Missing live now.precipitation returns unconfirmed even if daily has 0mm fallback."""
+    api = MagicMock()
+    # Live observation omits 'precipitation' completely
+    api.get_weather_now = AsyncMock(
+        return_value={
+            "metadata": {},
+            "condition": {"text": "Clear", "code": "100"},
+            "temperature": {"value": 24},
+            "humidity": 0.5,
+        }
+    )
+    # Daily forecast has 0mm precipitation for both daytime and nighttime
+    api.get_forecast = AsyncMock(
+        return_value={
+            "metadata": {},
+            "days": [
+                {
+                    "forecastStartTime": "2026-08-16T00:00:00+00:00",
+                    "daytime": {
+                        "condition": {"text": "Clear", "code": "100"},
+                        "precipitation": {"amount": {"value": 0}, "probability": 0.0},
+                    },
+                    "nighttime": {
+                        "condition": {"text": "Clear", "code": "150"},
+                        "precipitation": {"amount": {"value": 0}, "probability": 0.0},
+                    },
+                }
+            ],
+        }
+    )
+    # Hourly starts at next whole hour (21, 22, 23), so current hour (20:00) needs live now precip
+    api.get_hourly = AsyncMock(
+        return_value={
+            "metadata": {},
+            "hours": [
+                {
+                    "forecastTime": datetime(2026, 8, 16, h, 0, tzinfo=LOCAL_TZ)
+                    .astimezone(timezone.utc)
+                    .isoformat(),
+                    "condition": {"text": "Clear", "code": "100"},
+                    "temperature": {"value": 23},
+                    "humidity": 0.5,
+                    "precipitation": {"amount": {"value": 0}, "probability": 0.05},
+                }
+                for h in (21, 22, 23)
+            ],
+        }
+    )
+    api.get_air_v1 = AsyncMock(return_value={"metadata": {}, "indexes": []})
+    api.get_warning_v1 = AsyncMock(return_value={"metadata": {}, "alerts": []})
+    api.get_minutely = AsyncMock(return_value={"code": "200", "summary": "", "minutely": []})
+    api.get_indices = AsyncMock(return_value={"code": "200", "daily": []})
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_USE_TOKEN: True, CONF_HOST: "mockhost.qweatherapi.com"},
+        subentries_data=[
+            {
+                "subentry_type": SUBENTRY_TYPE_LOCATION,
+                "title": "SampleCity",
+                "unique_id": "qw_120.0_30.0",
+                "data": {CONF_LOCATION_ID: "120.0,30.0"},
+            }
+        ],
+    )
+    entry.add_to_hass(hass)
+    sub = entry.get_subentries_of_type(SUBENTRY_TYPE_LOCATION)[0]
+    coord = QWeatherUpdateCoordinator(hass, entry, sub, api, "2.0.3.1")
+    coord._store.async_save = AsyncMock()
+
+    with patch("custom_components.qweather_pro.coordinator.dt_util.now", return_value=NOW):
+        await coord.async_refresh()
+        assert coord.data["daily_rain_guidance"]["state"] == "unconfirmed"
+        rain_desc = next(d for d in ALL_SENSOR_DESCRIPTIONS if d.key == "daily_rain_guidance")
+        sensor = QWeatherSensor(coord, sub.subentry_id, rain_desc)
+        assert sensor.native_value == "unconfirmed"
+

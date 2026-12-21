@@ -39,12 +39,22 @@ async def test_runtime_data_none_returns_empty():
 async def test_runtime_data_per_location_payload():
     from custom_components.qweather_pro import QWeatherRuntimeData
 
-    coord = SimpleNamespace(data={"now": {"temp": 1}})
+    coord = SimpleNamespace(
+        data={
+            "now": {"temp": 1, "condition": "sunny", "humidity": 50, "degraded": False},
+            "city": "HiddenCity",
+            "warning": [{"title": "Hidden Title", "text": "Hidden Body"}],
+        }
+    )
     entry = MagicMock()
     entry.runtime_data = QWeatherRuntimeData(api=None, coordinators={"sub1": coord})
     entry.as_dict.return_value = {"data": {CONF_API_KEY: "x"}, "title": "T"}
     result = await async_get_config_entry_diagnostics(None, entry)
-    assert result["locations"] == {"sub1": {"now": {"temp": 1}}}
+    loc = result["locations"]["sub1"]
+    assert loc["now"] == {"condition": "sunny", "temp": 1, "humidity": 50, "degraded": False}
+    assert loc["warning_count"] == 1
+    assert "city" not in loc
+    assert "warning" not in loc
 
 async def test_redacts_sensitive_fields():
     data = {

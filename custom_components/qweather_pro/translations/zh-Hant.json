@@ -130,7 +130,14 @@
             "air_poll_interval": "空氣品質輪詢間隔（分鐘）",
             "warning_poll_interval": "氣象預警輪詢間隔（分鐘）",
             "indices_poll_interval": "生活指數輪詢間隔（分鐘）",
-            "minutely_poll_interval": "分鐘級降水輪詢間隔（分鐘）"
+            "minutely_poll_interval": "分鐘級降水輪詢間隔（分鐘）",
+            "now_validity_minutes": "即時天氣資料有效期（分鐘）",
+            "daily_validity_minutes": "每日預報資料有效期（分鐘）",
+            "hourly_validity_minutes": "每小時預報資料有效期（分鐘）",
+            "air_validity_minutes": "空氣品質資料有效期（分鐘）",
+            "warning_validity_minutes": "氣象預警資料有效期（分鐘）",
+            "indices_validity_minutes": "生活指數資料有效期（分鐘）",
+            "minutely_validity_minutes": "分鐘級降水資料有效期（分鐘）"
           }
         }
       },

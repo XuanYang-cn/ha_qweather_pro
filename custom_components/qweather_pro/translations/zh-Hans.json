@@ -130,7 +130,14 @@
             "air_poll_interval": "空气质量轮询周期 (分钟)",
             "warning_poll_interval": "气象预警轮询周期 (分钟)",
             "indices_poll_interval": "生活指数轮询周期 (分钟)",
-            "minutely_poll_interval": "分钟级降水轮询周期 (分钟)"
+            "minutely_poll_interval": "分钟级降水轮询周期 (分钟)",
+            "now_validity_minutes": "实况数据有效期 (分钟)",
+            "daily_validity_minutes": "逐日预报数据有效期 (分钟)",
+            "hourly_validity_minutes": "逐小时预报数据有效期 (分钟)",
+            "air_validity_minutes": "空气质量数据有效期 (分钟)",
+            "warning_validity_minutes": "气象预警数据有效期 (分钟)",
+            "indices_validity_minutes": "生活指数数据有效期 (分钟)",
+            "minutely_validity_minutes": "分钟级降水数据有效期 (分钟)"
           }
         }
       },

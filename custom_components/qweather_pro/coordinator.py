@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from datetime import datetime, timedelta
@@ -24,6 +25,7 @@ from .const import (
     CONF_ENABLE_MINUTELY, CONF_ENABLE_WEATHER_SUMMARY,
     CONF_ENABLE_CURRENT_HUMIDITY, CONF_ENABLE_CURRENT_TEMPERATURE,
     CONF_ENABLE_REGIONAL_WARNING, CONF_WARNING_JURISDICTION,
+    API_KEY_UPDATE_INTERVAL, DATASET_POLL_INTERVAL_KEYS,
     resolve_dataset_ttl, resolve_dataset_validity_window,
     resolve_update_interval, LANGUAGE_MAP, LOGGER
 )
@@ -33,6 +35,7 @@ from .warning_aggregator import (
     WarningContractError,
     WarningJurisdiction,
     build_regional_warning_contract,
+    reevaluate_regional_warning_contract,
 )
 from .warning_timeline import (
     WARNING_TIMELINE_STORE_VERSION,
@@ -72,6 +75,8 @@ DATASET_MAX_CONSECUTIVE_FAILURES: dict[str, int] = {
 
 # 持久化缓存存储版本（.storage/<DOMAIN>_cache_<subentry_id>）
 CACHE_STORE_VERSION = 1
+# 动态调度的安全最小唤醒间隔（秒）
+MIN_UPDATE_INTERVAL_SECONDS = 60
 
 class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """QWeather 数据异步调度中心（每位置一个，凭据经共享 API 客户端下发）."""
@@ -101,11 +106,15 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # 账号级 API 客户端由 setup 共享下发
         self.api = api
+        self._last_warning_error_code: str | None = None
 
+        initial_interval = self._compute_next_update_interval(
+            now_ts=None, now_dt=dt_util.now()
+        )
         super().__init__(
             hass, LOGGER, name=DOMAIN,
             config_entry=entry,
-            update_interval=self._base_interval,
+            update_interval=initial_interval,
         )
 
         # 初始化本地持久化缓存
@@ -159,8 +168,77 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return bool(self.subentry.data.get(flag_key, True))
 
     def _dataset_ttl(self, category: str) -> int:
-        """返回指定数据域的轮询 TTL（秒），未配置时使用上游默认值."""
-        return resolve_dataset_ttl(self.subentry.data, category)
+        """返回指定数据域的轮询 TTL（秒），未配置时使用上游默认值；API KEY 不低于 100 分钟."""
+        ttl = resolve_dataset_ttl(self.subentry.data, category)
+        if not self.entry.data.get(CONF_USE_TOKEN):
+            return max(ttl, API_KEY_UPDATE_INTERVAL * 60)
+        return ttl
+
+    def _active_datasets(self) -> tuple[str, ...]:
+        """返回当前位置处于启用状态的数据域列表."""
+        if self.minutely_enabled:
+            return ("now", "daily", "hourly", "minutely", "warning", "air", "indices")
+        return ("now", "daily", "hourly", "warning", "air", "indices")
+
+    def _dataset_schedule_seconds(self, category: str, now_dt: datetime) -> int:
+        """返回单个数据域在 now_dt 时刻的有效调度周期（秒）."""
+        use_token = bool(self.entry.data.get(CONF_USE_TOKEN))
+        base_seconds = int(self._base_interval.total_seconds())
+        if category == "now":
+            return base_seconds
+        spec = DATASET_POLL_INTERVAL_KEYS.get(category)
+        if spec is None:
+            return base_seconds
+        conf_key, default_ttl = spec
+        if not use_token:
+            raw_seconds = max(default_ttl, API_KEY_UPDATE_INTERVAL * 60)
+        else:
+            explicit_ttl: int | None = None
+            if conf_key in self.subentry.data:
+                try:
+                    minutes = int(self.subentry.data[conf_key])
+                except (TypeError, ValueError):
+                    minutes = 0
+                if minutes > 0:
+                    explicit_ttl = minutes * 60
+            raw_seconds = (
+                explicit_ttl
+                if explicit_ttl is not None
+                else max(default_ttl, base_seconds)
+            )
+        is_night = 0 <= now_dt.hour < 5
+        return raw_seconds * 2 if is_night else raw_seconds
+
+    def _compute_next_update_interval(
+        self,
+        *,
+        now_ts: float | None = None,
+        now_dt: datetime | None = None,
+        failed_categories: set[str] | None = None,
+    ) -> timedelta:
+        """按所有启用数据域的最早下次到期时间动态计算 coordinator 唤醒间隔."""
+        ref_dt = dt_util.now() if now_dt is None else now_dt
+        use_token = bool(self.entry.data.get(CONF_USE_TOKEN))
+        min_floor = (
+            MIN_UPDATE_INTERVAL_SECONDS
+            if use_token
+            else API_KEY_UPDATE_INTERVAL * 60
+        )
+        failed = failed_categories or set()
+        deltas: list[float] = []
+        for category in self._active_datasets():
+            interval = self._dataset_schedule_seconds(category, ref_dt)
+            if now_ts is None or category in failed:
+                deltas.append(float(interval))
+                continue
+            last_ok = self._last_update_times.get(category)
+            if last_ok is None:
+                deltas.append(float(interval))
+                continue
+            deltas.append((last_ok + interval) - now_ts)
+        earliest = min(deltas) if deltas else float(self._base_interval.total_seconds())
+        clamped = max(min_floor, int(math.ceil(earliest)))
+        return timedelta(seconds=clamped)
 
     def _dataset_validity_window(self, category: str) -> int | None:
         """返回指定数据域的有效期（秒）；未显式覆写时按轮询间隔与数据集 TTL 兜底."""
@@ -236,27 +314,43 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     **filtered["weather_abstract"],
                     "aqi_level": None,
                 }
+        ref_dt = (
+            dt_util.as_local(dt_util.utc_from_timestamp(now_ts))
+            if now_ts is not None
+            else dt_util.now()
+        )
         if not self.is_dataset_available("warning", now_ts):
             filtered["warning"] = []
             if "warning_contract" in filtered:
                 filtered["warning_contract"] = None
+        elif isinstance(filtered.get("warning_contract"), dict):
+            reevaluated = reevaluate_regional_warning_contract(
+                filtered["warning_contract"], ref_dt
+            )
+            filtered["warning_contract"] = reevaluated
+            filtered["warning"] = list(reevaluated.get("effective_warnings") or [])
         if not self.is_dataset_available("indices", now_ts):
             filtered["indices"] = []
         if not self.is_dataset_available("minutely", now_ts):
             filtered["minutely_summary"] = None
             filtered["minutely_detail"] = []
         if "daily_rain_guidance" in filtered:
-            ref_dt = (
-                dt_util.as_local(dt_util.utc_from_timestamp(now_ts))
-                if now_ts is not None
-                else dt_util.now()
+            raw_now = (
+                self._cache_data.get("now")
+                if isinstance(getattr(self, "_cache_data", None), dict)
+                else None
+            )
+            current_for_rain = (
+                self._live_now_for_rain_guidance(raw_now)
+                if now_ok and isinstance(raw_now, dict) and raw_now
+                else (filtered.get("now") if now_ok else {})
             )
             filtered["daily_rain_guidance"] = daily_rain_guidance(
                 filtered.get("hourly"),
                 hourly_available=self.is_dataset_available("hourly", now_ts),
                 now=ref_dt,
                 local_time_zone=ref_dt.tzinfo,
-                current_weather=filtered.get("now"),
+                current_weather=current_for_rain,
                 current_available=now_ok,
             )
         return filtered
@@ -273,19 +367,39 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 res.get("code") if isinstance(res, dict) else type(res).__name__,
             )
 
-    def _should_update(self, category: str, ttl: int) -> bool:
-        """分时更新判断."""
-        now_ts = time.time()
-        now_dt = dt_util.now()
-        is_night = 0 <= now_dt.hour < 5
-        actual_ttl = ttl * 2 if is_night else ttl
+    def _should_update(
+        self,
+        category: str,
+        ttl: int | None = None,
+        *,
+        now_ts: float | None = None,
+        now_dt: datetime | None = None,
+    ) -> bool:
+        """分时更新判断（含 now 门控、夜间 2× 降频与 API KEY 100m 下限）."""
+        ref_ts = time.time() if now_ts is None else now_ts
+        ref_dt = dt_util.now() if now_dt is None else now_dt
         last_time = self._last_update_times.get(category, 0)
-        result = (now_ts - last_time) > actual_ttl
+        if category == "now":
+            actual_ttl = int(self._base_interval.total_seconds())
+            return last_time == 0 or (ref_ts - last_time) >= actual_ttl
+
+        base_ttl = self._dataset_ttl(category) if ttl is None else ttl
+        if not self.entry.data.get(CONF_USE_TOKEN):
+            base_ttl = max(base_ttl, API_KEY_UPDATE_INTERVAL * 60)
+        is_night = 0 <= ref_dt.hour < 5
+        actual_ttl = base_ttl * 2 if is_night else base_ttl
+        result = last_time == 0 or (ref_ts - last_time) >= actual_ttl
 
         if result and is_night:
             LOGGER.debug("QWeather 深夜降频模式生效: %s 将在 %s 秒后更新", category, actual_ttl)
 
         return result
+
+    def _warning_cache_identity(self) -> tuple[str, str | None]:
+        """返回当前位置预警缓存的模式与行政区标识."""
+        if self._warning_jurisdiction is not None:
+            return "regional", self._warning_jurisdiction.jurisdiction_key
+        return "single", None
 
     # 持久化缓存
     async def _async_load_warning_timeline(self) -> None:
@@ -318,10 +432,29 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not isinstance(cache, dict) or not isinstance(updated_at, dict):
             return
 
+        expected_warning_mode, expected_warning_jkey = self._warning_cache_identity()
+        warning_cache_matches = (
+            data.get("warning_mode") == expected_warning_mode
+            and data.get("warning_jurisdiction_key") == expected_warning_jkey
+        )
+        if not warning_cache_matches:
+            self._cache_data["warning"] = {}
+            self._last_update_times.pop("warning", None)
+            self._cache_meta.pop("warning", None)
+
         now_ts = time.time()
         for category, payload in cache.items():
             if category not in self._cache_data or not isinstance(payload, dict) or not payload:
                 continue
+            if category == "warning":
+                if not warning_cache_matches:
+                    LOGGER.debug("QWeather 丢弃模式或行政区不匹配的持久化预警缓存")
+                    continue
+                if expected_warning_mode == "regional" and not isinstance(
+                    payload.get("_regional_contract"), dict
+                ):
+                    LOGGER.debug("QWeather 丢弃缺少区域契约的持久化预警缓存")
+                    continue
             raw_ts = updated_at.get(category)
             if not isinstance(raw_ts, (int, float)) or raw_ts <= 0:
                 continue
@@ -336,9 +469,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_save_cache(self) -> None:
         """刷新成功后把缓存与时间戳落盘，供下次重启复用。"""
+        warning_mode, warning_jkey = self._warning_cache_identity()
         payload = {
             "cache": dict(self._cache_data),
             "updated_at": dict(self._last_update_times),
+            "warning_mode": warning_mode,
+            "warning_jurisdiction_key": warning_jkey,
         }
         try:
             await self._store.async_save(payload)
@@ -503,6 +639,23 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         return merged
 
+    def _live_now_for_rain_guidance(self, now_raw: dict[str, Any]) -> dict[str, Any]:
+        """提取未经 daily 回退或 0.0 默认填充的原始实况观测字段供降雨提示使用."""
+        if not isinstance(now_raw, dict) or not now_raw:
+            return {}
+        cond = now_raw.get("condition")
+        cond_code = cond.get("code") if isinstance(cond, dict) else None
+        precip_obj = now_raw.get("precipitation")
+        amount_obj = precip_obj.get("amount") if isinstance(precip_obj, dict) else None
+        raw_precip = self._to_f(
+            amount_obj.get("value") if isinstance(amount_obj, dict) else None
+        )
+        return {
+            "precip": raw_precip,
+            "icon": cond_code,
+            "condition": CONDITION_MAP.get(cond_code) if cond_code is not None else None,
+        }
+
     async def _async_update_data(self) -> dict[str, Any]:
         """主抓取任务：调用 api.py 进行多端点并发请求."""
         # 国际化语言适配
@@ -524,18 +677,19 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             raise UpdateFailed(f"Invalid location format: {self.location}")
 
-        # 各端点按 TTL 并发抓取（夜间 ×2）；实况为关键端点，始终拉取
-        tasks.append(self.api.get_weather_now(lat, lon, qweather_lang))
-        task_map.append("now")
+        # 各端点按独立周期并发抓取；仅拉取本轮已到期的数据域
+        if self._should_update("now", now_ts=now_ts, now_dt=now_dt):
+            tasks.append(self.api.get_weather_now(lat, lon, qweather_lang))
+            task_map.append("now")
 
         # 逐日预报 (带 TTL 保护；V1 仅支持 1-10 天，旧配置可能残留 15/30，需钳制)
-        if self._should_update("daily", self._dataset_ttl("daily")):
+        if self._should_update("daily", self._dataset_ttl("daily"), now_ts=now_ts, now_dt=now_dt):
             d_val = self._steps(options.get(CONF_DAILYSTEPS), 7, 1, 10)
             tasks.append(self.api.get_forecast(lat, lon, d_val, qweather_lang))
             task_map.append("daily")
 
         # 逐小时预报 (带 TTL 保护；V1 上限 240 小时，旧配置可能残留越界值)
-        if self._should_update("hourly", self._dataset_ttl("hourly")):
+        if self._should_update("hourly", self._dataset_ttl("hourly"), now_ts=now_ts, now_dt=now_dt):
             h_val = self._steps(options.get(CONF_HOURLYSTEPS), 24, 1, 240)
             tasks.append(self.api.get_hourly(lat, lon, h_val, qweather_lang))
             task_map.append("hourly")
@@ -545,12 +699,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cache_data["minutely"] = {}
             self._last_update_times.pop("minutely", None)
             self._cache_meta.pop("minutely", None)
-        elif self._should_update("minutely", self._dataset_ttl("minutely")):
+        elif self._should_update("minutely", self._dataset_ttl("minutely"), now_ts=now_ts, now_dt=now_dt):
             tasks.append(self.api.get_minutely(lat, lon, restricted_lang))
             task_map.append("minutely")
 
         # 预警
-        if self._should_update("warning", self._dataset_ttl("warning")):
+        if self._should_update("warning", self._dataset_ttl("warning"), now_ts=now_ts, now_dt=now_dt):
             if self._warning_jurisdiction is not None:
                 tasks.append(
                     self._async_fetch_regional_warnings(lat, lon, qweather_lang, now_dt)
@@ -560,19 +714,25 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             task_map.append("warning")
 
         # 专业空气质量
-        if self._should_update("air", self._dataset_ttl("air")):
+        if self._should_update("air", self._dataset_ttl("air"), now_ts=now_ts, now_dt=now_dt):
             tasks.append(self.api.get_air_v1(lat, lon, qweather_lang))
             task_map.append("air")
 
         # 生活指数
-        if self._should_update("indices", self._dataset_ttl("indices")):
+        if self._should_update("indices", self._dataset_ttl("indices"), now_ts=now_ts, now_dt=now_dt):
             tasks.append(self.api.get_indices(lat, lon, restricted_lang))
             task_map.append("indices")
+
+        # 手动提前刷新且无任何数据域到期时，回退拉取核心实况端点
+        if not tasks:
+            tasks.append(self.api.get_weather_now(lat, lon, qweather_lang))
+            task_map.append("now")
 
         # 并发执行与结果合并
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
             success_any = False
+            failed_categories: set[str] = set()
 
             for i, res in enumerate(results):
                 category = task_map[i]
@@ -580,11 +740,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     # api 层本地认证失败（如私钥损坏）与服务端 401/403 同样上抛触发 reauth
                     raise res
                 if isinstance(res, WarningContractError):
+                    self._last_warning_error_code = res.error_code
                     LOGGER.warning(
                         "QWeather regional warning contract error: error_code=%s",
                         res.error_code,
                     )
                     self._record_dataset_failure(category, res)
+                    failed_categories.add(category)
                     continue
                 if isinstance(res, dict) and res.get("code") in ("401", "403"):
                     # API 明确返回认证/权限错误：凭据失效，进入 reauth
@@ -598,27 +760,39 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ) from None
                 if isinstance(res, dict) and (res.get("code") == "200" or "metadata" in res):
                     if res.get("http_status"):
+                        if category == "warning":
+                            self._last_warning_error_code = "warning_fetch_failed"
                         self._record_dataset_failure(category, res)
+                        failed_categories.add(category)
                     else:
                         self._cache_data[category] = res
                         self._last_update_times[category] = now_ts
                         self._dataset_failures[category] = 0
                         self._cache_meta[category] = {"fetched_at": now_ts, "fresh": True}
+                        if category == "warning":
+                            self._last_warning_error_code = None
                         success_any = True
                 else:
+                    if category == "warning":
+                        self._last_warning_error_code = "warning_fetch_failed"
                     self._record_dataset_failure(category, res)
+                    failed_categories.add(category)
 
             if success_any:
                 if self._consecutive_failures > 0:
                     LOGGER.info("和风天气：通信已恢复正常，回归标准刷新频率")
                 self._consecutive_failures = 0
-                self.update_interval = self._base_interval
+                self.update_interval = self._compute_next_update_interval(
+                    now_ts=now_ts, now_dt=now_dt, failed_categories=failed_categories
+                )
                 # 落盘缓存（含时间戳），供下次重启复用
                 await self.async_save_cache()
             elif self._has_any_valid_dataset(now_ts):
-                # 静默轮询下仅有单端点到期且失败，但其他数据域仍有效：保持标准轮询与局部可用性隔离
+                # 静默轮询下仅有单端点到期且失败，但其他数据域仍有效：保持动态调度与局部可用性隔离
                 self._consecutive_failures = 0
-                self.update_interval = self._base_interval
+                self.update_interval = self._compute_next_update_interval(
+                    now_ts=now_ts, now_dt=now_dt, failed_categories=failed_categories
+                )
                 LOGGER.debug("和风天气：本轮抓取未成功，但仍有有效数据域，保持局部降级运行")
             else:
                 # 2026.12+ 用 UpdateFailedUnreachable（失败日志降 info 级）；旧版回退 UpdateFailed
@@ -651,12 +825,14 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         indices_list = c.get("indices", {}).get("daily", [])
         minutely_raw = c.get("minutely", {})
 
-        # 预警深度解析与非活跃记录过滤（双源配置启用时输出 warning_contract）
+        # 预警深度解析与非活跃记录过滤（双源配置启用时输出 warning_contract，并在非预警轮询中重筛已过期预警）
         warning_contract: dict[str, Any] | None = None
         if self._warning_jurisdiction is not None:
             raw_contract = c.get("warning", {}).get("_regional_contract")
             if self.is_dataset_available("warning", now_ts) and isinstance(raw_contract, dict):
-                warning_contract = dict(raw_contract)
+                warning_contract = reevaluate_regional_warning_contract(
+                    raw_contract, now_dt
+                )
                 if self._warning_timeline is not None:
                     self._warning_timeline.prune(now_dt)
                     warning_contract["history"] = self._warning_timeline.events
@@ -725,7 +901,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hourly_available=self.is_dataset_available("hourly", now_ts),
                 now=now_dt,
                 local_time_zone=now_dt.tzinfo,
-                current_weather=merged_now,
+                current_weather=self._live_now_for_rain_guidance(now_raw),
                 current_available=self.is_dataset_available("now", now_ts),
             ),
             "indices": self._parse_indices(indices_list),
@@ -787,8 +963,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(loc, dict)
                 and str(loc.get("id", "")).strip() == self._warning_jurisdiction.city_id
             ),
-            locations[0],
+            None,
         )
+        if match is None:
+            raise WarningContractError(
+                "Unable to resolve exact city warning coordinates",
+                error_code="city_lookup_failed",
+            )
         try:
             city_lon = f"{round(float(match['lon']), 2)}"
             city_lat = f"{round(float(match['lat']), 2)}"
@@ -799,6 +980,20 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
         self._city_warning_coords = (city_lon, city_lat)
         return self._city_warning_coords
+
+    @staticmethod
+    def _extract_regional_alerts(resp: dict[str, Any]) -> list[Any]:
+        """严格校验双源预警响应的 alerts 字段；仅显式 zeroResult=True 允许缺省为空列表."""
+        alerts = resp.get("alerts")
+        if isinstance(alerts, list):
+            return alerts
+        meta = resp.get("metadata")
+        if alerts is None and isinstance(meta, dict) and meta.get("zeroResult") is True:
+            return []
+        raise WarningContractError(
+            "Regional warning response has missing or non-list alerts",
+            error_code="invalid_alert_list",
+        )
 
     async def _async_fetch_regional_warnings(
         self,
@@ -837,8 +1032,8 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     error_code="warning_fetch_failed",
                 )
 
-        city_alerts = city_res.get("alerts") if "alerts" in city_res else []
-        district_alerts = district_res.get("alerts") if "alerts" in district_res else []
+        city_alerts = self._extract_regional_alerts(city_res)
+        district_alerts = self._extract_regional_alerts(district_res)
         contract = build_regional_warning_contract(
             self._warning_jurisdiction,
             city_alerts=city_alerts,
