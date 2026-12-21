@@ -21,8 +21,10 @@ from .const import (
     DOMAIN, CONF_API_KEY, CONF_LOCATION_ID, CONF_USE_TOKEN,
     CONF_PROJECT_ID, CONF_KEY_ID, CONF_PRIVATE_KEY, CONF_ISS,
     SUGGESTION_TYPE_MAP, CONF_DAILYSTEPS, CONF_HOURLYSTEPS,
-    CONF_ENABLE_MINUTELY, CONF_ENABLE_REGIONAL_WARNING,
-    CONF_WARNING_JURISDICTION,
+    CONF_ENABLE_MINUTELY, CONF_ENABLE_WEATHER_SUMMARY,
+    CONF_ENABLE_CURRENT_HUMIDITY, CONF_ENABLE_CURRENT_TEMPERATURE,
+    CONF_ENABLE_REGIONAL_WARNING, CONF_WARNING_JURISDICTION,
+    resolve_dataset_ttl, resolve_dataset_validity_window,
     resolve_update_interval, LANGUAGE_MAP, LOGGER
 )
 from .condition import CONDITION_MAP
@@ -142,17 +144,38 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else None
         )
 
+    _OPTIONAL_SENSOR_FLAGS: dict[str, str] = {
+        "precipitation_summary": CONF_ENABLE_MINUTELY,
+        "weather_summary": CONF_ENABLE_WEATHER_SUMMARY,
+        "current_humidity": CONF_ENABLE_CURRENT_HUMIDITY,
+        "current_temperature": CONF_ENABLE_CURRENT_TEMPERATURE,
+    }
+
+    def is_sensor_enabled(self, sensor_key: str) -> bool:
+        """判断可选传感器是否启用（默认全部 True，保持上游向后兼容）."""
+        flag_key = self._OPTIONAL_SENSOR_FLAGS.get(sensor_key)
+        if flag_key is None:
+            return True
+        return bool(self.subentry.data.get(flag_key, True))
+
+    def _dataset_ttl(self, category: str) -> int:
+        """返回指定数据域的轮询 TTL（秒），未配置时使用上游默认值."""
+        return resolve_dataset_ttl(self.subentry.data, category)
+
     def _dataset_validity_window(self, category: str) -> int | None:
-        """返回指定数据域的有效期（秒）；若用户配置的轮询间隔更大，则按 2×轮询间隔兜底."""
-        base_window = DATASET_VALIDITY_WINDOWS.get(category)
-        if base_window is None:
-            return None
+        """返回指定数据域的有效期（秒）；未显式覆写时按轮询间隔与数据集 TTL 兜底."""
+        base_window, explicit = resolve_dataset_validity_window(
+            self.subentry.data, category, DATASET_VALIDITY_WINDOWS.get(category)
+        )
+        if base_window is None or explicit:
+            return base_window
         interval_floor = (
             int(self._base_interval.total_seconds() * 2)
             if hasattr(self, "_base_interval")
             else 0
         )
-        return max(base_window, interval_floor)
+        ttl_floor = self._dataset_ttl(category) * 2
+        return max(base_window, interval_floor, ttl_floor)
 
     def is_dataset_available(self, category: str, now_ts: float | None = None) -> bool:
         """按数据域判断可用性：需存在有效期内成功记录且未达到连续失败阈值."""
@@ -506,13 +529,13 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         task_map.append("now")
 
         # 逐日预报 (带 TTL 保护；V1 仅支持 1-10 天，旧配置可能残留 15/30，需钳制)
-        if self._should_update("daily", TTL_DAILY):
+        if self._should_update("daily", self._dataset_ttl("daily")):
             d_val = self._steps(options.get(CONF_DAILYSTEPS), 7, 1, 10)
             tasks.append(self.api.get_forecast(lat, lon, d_val, qweather_lang))
             task_map.append("daily")
 
         # 逐小时预报 (带 TTL 保护；V1 上限 240 小时，旧配置可能残留越界值)
-        if self._should_update("hourly", TTL_HOURLY):
+        if self._should_update("hourly", self._dataset_ttl("hourly")):
             h_val = self._steps(options.get(CONF_HOURLYSTEPS), 24, 1, 240)
             tasks.append(self.api.get_hourly(lat, lon, h_val, qweather_lang))
             task_map.append("hourly")
@@ -522,12 +545,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cache_data["minutely"] = {}
             self._last_update_times.pop("minutely", None)
             self._cache_meta.pop("minutely", None)
-        elif self._should_update("minutely", TTL_MINUTELY):
+        elif self._should_update("minutely", self._dataset_ttl("minutely")):
             tasks.append(self.api.get_minutely(lat, lon, restricted_lang))
             task_map.append("minutely")
 
         # 预警
-        if self._should_update("warning", TTL_WARNING):
+        if self._should_update("warning", self._dataset_ttl("warning")):
             if self._warning_jurisdiction is not None:
                 tasks.append(
                     self._async_fetch_regional_warnings(lat, lon, qweather_lang, now_dt)
@@ -537,12 +560,12 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             task_map.append("warning")
 
         # 专业空气质量
-        if self._should_update("air", TTL_AIR):
+        if self._should_update("air", self._dataset_ttl("air")):
             tasks.append(self.api.get_air_v1(lat, lon, qweather_lang))
             task_map.append("air")
 
         # 生活指数
-        if self._should_update("indices", TTL_INDICES):
+        if self._should_update("indices", self._dataset_ttl("indices")):
             tasks.append(self.api.get_indices(lat, lon, restricted_lang))
             task_map.append("indices")
 

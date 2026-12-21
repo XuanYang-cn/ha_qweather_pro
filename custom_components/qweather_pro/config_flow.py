@@ -34,8 +34,12 @@ from .const import (
     CONF_CUSTOM_UI,
     CONF_CUSTOM_MORE_INFO,
     CONF_ENABLE_MINUTELY,
+    CONF_ENABLE_WEATHER_SUMMARY,
+    CONF_ENABLE_CURRENT_HUMIDITY,
+    CONF_ENABLE_CURRENT_TEMPERATURE,
     CONF_ENABLE_REGIONAL_WARNING,
     CONF_WARNING_JURISDICTION,
+    DATASET_POLL_INTERVAL_KEYS,
     SUBENTRY_TYPE_LOCATION,
     DEFAULT_UPDATE_INTERVAL,
     LANGUAGE_MAP,
@@ -112,6 +116,9 @@ def _location_options_schema_fields(
     fields[probatio.Required(CONF_CUSTOM_UI, default=current.get(CONF_CUSTOM_UI, False))] = selector.BooleanSelector()
     fields[probatio.Required(CONF_CUSTOM_MORE_INFO, default=current.get(CONF_CUSTOM_MORE_INFO, False))] = selector.BooleanSelector()
     fields[probatio.Required(CONF_ENABLE_MINUTELY, default=bool(current.get(CONF_ENABLE_MINUTELY, True)))] = selector.BooleanSelector()
+    fields[probatio.Optional(CONF_ENABLE_WEATHER_SUMMARY, default=bool(current.get(CONF_ENABLE_WEATHER_SUMMARY, True)))] = selector.BooleanSelector()
+    fields[probatio.Optional(CONF_ENABLE_CURRENT_HUMIDITY, default=bool(current.get(CONF_ENABLE_CURRENT_HUMIDITY, True)))] = selector.BooleanSelector()
+    fields[probatio.Optional(CONF_ENABLE_CURRENT_TEMPERATURE, default=bool(current.get(CONF_ENABLE_CURRENT_TEMPERATURE, True)))] = selector.BooleanSelector()
     fields[
         probatio.Optional(
             CONF_ENABLE_REGIONAL_WARNING,
@@ -123,6 +130,22 @@ def _location_options_schema_fields(
             ),
         )
     ] = selector.BooleanSelector()
+    if use_token:
+        for conf_key, default_ttl in DATASET_POLL_INTERVAL_KEYS.values():
+            default_min = max(5, default_ttl // 60)
+            fields[
+                probatio.Optional(
+                    conf_key,
+                    default=int(current.get(conf_key, default_min)),
+                )
+            ] = selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=5,
+                    max=1440,
+                    step=1,
+                    mode=selector.NumberSelectorMode.BOX,
+                )
+            )
     return fields
 
 

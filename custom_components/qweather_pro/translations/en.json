@@ -121,7 +121,16 @@
             "custom_ui": "Enable Custom UI Support (global)",
             "custom_more_info": "Replace native detail popup",
             "enable_minutely": "Enable Minutely Precipitation Forecast",
-            "enable_regional_warning": "Enable Dual-Scope City & District Warning Aggregation"
+            "enable_weather_summary": "Enable Weather Briefing Sensor",
+            "enable_current_humidity": "Enable Current Humidity Sensor",
+            "enable_current_temperature": "Enable Current Temperature Sensor",
+            "enable_regional_warning": "Enable Dual-Scope City & District Warning Aggregation",
+            "daily_poll_interval": "Daily Forecast Polling Interval (minutes)",
+            "hourly_poll_interval": "Hourly Forecast Polling Interval (minutes)",
+            "air_poll_interval": "Air Quality Polling Interval (minutes)",
+            "warning_poll_interval": "Weather Warnings Polling Interval (minutes)",
+            "indices_poll_interval": "Life Indices Polling Interval (minutes)",
+            "minutely_poll_interval": "Minutely Precipitation Polling Interval (minutes)"
           }
         }
       },

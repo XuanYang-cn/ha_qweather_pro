@@ -38,8 +38,28 @@ CONF_DAILYSTEPS: Final = "dailysteps"
 CONF_CUSTOM_UI: Final = "custom_ui"
 CONF_CUSTOM_MORE_INFO: Final = "custom_more_info"
 CONF_ENABLE_MINUTELY: Final = "enable_minutely"
+CONF_ENABLE_WEATHER_SUMMARY: Final = "enable_weather_summary"
+CONF_ENABLE_CURRENT_HUMIDITY: Final = "enable_current_humidity"
+CONF_ENABLE_CURRENT_TEMPERATURE: Final = "enable_current_temperature"
 CONF_ENABLE_REGIONAL_WARNING: Final = "enable_regional_warning"
 CONF_WARNING_JURISDICTION: Final = "warning_jurisdiction"
+CONF_DAILY_POLL_INTERVAL: Final = "daily_poll_interval"
+CONF_HOURLY_POLL_INTERVAL: Final = "hourly_poll_interval"
+CONF_AIR_POLL_INTERVAL: Final = "air_poll_interval"
+CONF_WARNING_POLL_INTERVAL: Final = "warning_poll_interval"
+CONF_INDICES_POLL_INTERVAL: Final = "indices_poll_interval"
+CONF_MINUTELY_POLL_INTERVAL: Final = "minutely_poll_interval"
+CONF_DATASET_VALIDITY_WINDOWS: Final = "dataset_validity_windows"
+
+# 数据集级轮询间隔配置键与默认 TTL（秒）
+DATASET_POLL_INTERVAL_KEYS: Final[dict[str, tuple[str, int]]] = {
+    "daily": (CONF_DAILY_POLL_INTERVAL, 7200),
+    "hourly": (CONF_HOURLY_POLL_INTERVAL, 3600),
+    "air": (CONF_AIR_POLL_INTERVAL, 3600),
+    "warning": (CONF_WARNING_POLL_INTERVAL, 300),
+    "indices": (CONF_INDICES_POLL_INTERVAL, 3600),
+    "minutely": (CONF_MINUTELY_POLL_INTERVAL, 900),
+}
 
 # 位置级 options 键（v1.3.0 起下沉 location 子条目 data；父条目 options 弃用）
 LOCATION_OPTION_KEYS: Final = (
@@ -49,8 +69,18 @@ LOCATION_OPTION_KEYS: Final = (
     CONF_CUSTOM_UI,
     CONF_CUSTOM_MORE_INFO,
     CONF_ENABLE_MINUTELY,
+    CONF_ENABLE_WEATHER_SUMMARY,
+    CONF_ENABLE_CURRENT_HUMIDITY,
+    CONF_ENABLE_CURRENT_TEMPERATURE,
     CONF_ENABLE_REGIONAL_WARNING,
     CONF_WARNING_JURISDICTION,
+    CONF_DAILY_POLL_INTERVAL,
+    CONF_HOURLY_POLL_INTERVAL,
+    CONF_AIR_POLL_INTERVAL,
+    CONF_WARNING_POLL_INTERVAL,
+    CONF_INDICES_POLL_INTERVAL,
+    CONF_MINUTELY_POLL_INTERVAL,
+    CONF_DATASET_VALIDITY_WINDOWS,
 )
 
 # 账号条目 data 白名单键：迁移/合并时只保留凭据，其余（位置、legacy 死键）全部剥离
@@ -69,15 +99,64 @@ def location_options_data(use_token: bool, source: Mapping[str, Any]) -> dict[st
     data: dict[str, Any] = {
         CONF_DAILYSTEPS: source.get(CONF_DAILYSTEPS, "7"),
         CONF_HOURLYSTEPS: source.get(CONF_HOURLYSTEPS, "24"),
-        CONF_CUSTOM_UI: source.get(CONF_CUSTOM_UI, False),
-        CONF_CUSTOM_MORE_INFO: source.get(CONF_CUSTOM_MORE_INFO, False),
+        CONF_CUSTOM_UI: bool(source.get(CONF_CUSTOM_UI, False)),
+        CONF_CUSTOM_MORE_INFO: bool(source.get(CONF_CUSTOM_MORE_INFO, False)),
         CONF_ENABLE_MINUTELY: bool(source.get(CONF_ENABLE_MINUTELY, True)),
+        CONF_ENABLE_WEATHER_SUMMARY: bool(source.get(CONF_ENABLE_WEATHER_SUMMARY, True)),
+        CONF_ENABLE_CURRENT_HUMIDITY: bool(source.get(CONF_ENABLE_CURRENT_HUMIDITY, True)),
+        CONF_ENABLE_CURRENT_TEMPERATURE: bool(
+            source.get(CONF_ENABLE_CURRENT_TEMPERATURE, True)
+        ),
     }
     if CONF_ENABLE_REGIONAL_WARNING in source:
         data[CONF_ENABLE_REGIONAL_WARNING] = bool(source[CONF_ENABLE_REGIONAL_WARNING])
     if use_token:
         data[CONF_UPDATE_INTERVAL] = source.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
+        for conf_key, _default_ttl in DATASET_POLL_INTERVAL_KEYS.values():
+            if conf_key in source:
+                try:
+                    minutes = int(source[conf_key])
+                except (TypeError, ValueError):
+                    continue
+                if minutes > 0:
+                    data[conf_key] = minutes
+    if isinstance(source.get(CONF_DATASET_VALIDITY_WINDOWS), Mapping):
+        data[CONF_DATASET_VALIDITY_WINDOWS] = dict(source[CONF_DATASET_VALIDITY_WINDOWS])
     return data
+
+
+def resolve_dataset_ttl(options: Mapping[str, Any] | None, category: str) -> int:
+    """解析单个数据域的缓存 TTL（秒）；未配置或非法时回退上游默认值."""
+    spec = DATASET_POLL_INTERVAL_KEYS.get(category)
+    if spec is None:
+        return 0
+    conf_key, default_ttl = spec
+    if options and conf_key in options:
+        try:
+            minutes = int(options[conf_key])
+        except (TypeError, ValueError):
+            pass
+        else:
+            if minutes > 0:
+                return minutes * 60
+    return default_ttl
+
+
+def resolve_dataset_validity_window(
+    options: Mapping[str, Any] | None, category: str, default_window: int | None
+) -> tuple[int | None, bool]:
+    """解析单个数据域的业务有效期（秒）及是否由用户显式覆盖."""
+    if options and isinstance(options.get(CONF_DATASET_VALIDITY_WINDOWS), Mapping):
+        raw = options[CONF_DATASET_VALIDITY_WINDOWS].get(category)
+        if raw is not None:
+            try:
+                seconds = int(raw)
+            except (TypeError, ValueError):
+                pass
+            else:
+                if seconds > 0:
+                    return seconds, True
+    return default_window, False
 
 ATTR_UPDATE_TIME: Final = "update_time"
 ATTR_AQI: Final = "aqi"

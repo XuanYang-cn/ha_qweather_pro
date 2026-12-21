@@ -121,7 +121,16 @@
             "custom_ui": "启用自定义前端 UI 支持（全局）",
             "custom_more_info": "覆盖原生详情弹窗",
             "enable_minutely": "启用分钟级降水预报",
-            "enable_regional_warning": "启用市/区双源气象预警聚合"
+            "enable_weather_summary": "启用天气概况传感器",
+            "enable_current_humidity": "启用实时湿度传感器",
+            "enable_current_temperature": "启用实时温度传感器",
+            "enable_regional_warning": "启用市/区双源气象预警聚合",
+            "daily_poll_interval": "逐日预报轮询周期 (分钟)",
+            "hourly_poll_interval": "逐小时预报轮询周期 (分钟)",
+            "air_poll_interval": "空气质量轮询周期 (分钟)",
+            "warning_poll_interval": "气象预警轮询周期 (分钟)",
+            "indices_poll_interval": "生活指数轮询周期 (分钟)",
+            "minutely_poll_interval": "分钟级降水轮询周期 (分钟)"
           }
         }
       },

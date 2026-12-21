@@ -190,17 +190,20 @@ async def async_setup_entry(
     runtime = entry.runtime_data
     ent_reg = er.async_get(hass) if hass is not None else None
     for subentry_id, coordinator in runtime.coordinators.items():
-        if not coordinator.minutely_enabled and ent_reg is not None:
-            stale_entity_id = ent_reg.async_get_entity_id(
-                "sensor", DOMAIN, f"{subentry_id}_precipitation_summary"
-            )
-            if stale_entity_id is not None:
-                ent_reg.async_remove(stale_entity_id)
+        enabled_descriptions = []
+        for description in ALL_SENSOR_DESCRIPTIONS:
+            if coordinator.is_sensor_enabled(description.key):
+                enabled_descriptions.append(description)
+            elif ent_reg is not None:
+                stale_entity_id = ent_reg.async_get_entity_id(
+                    "sensor", DOMAIN, f"{subentry_id}_{description.key}"
+                )
+                if stale_entity_id is not None:
+                    ent_reg.async_remove(stale_entity_id)
         async_add_entities(
             (
                 QWeatherSensor(coordinator, subentry_id, description)
-                for description in ALL_SENSOR_DESCRIPTIONS
-                if description.key != "precipitation_summary" or coordinator.minutely_enabled
+                for description in enabled_descriptions
             ),
             config_subentry_id=subentry_id,
         )

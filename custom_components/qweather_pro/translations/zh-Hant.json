@@ -121,7 +121,16 @@
             "custom_ui": "啟用自訂前端 UI 支援（全域）",
             "custom_more_info": "覆蓋原生詳情彈窗",
             "enable_minutely": "啟用分鐘級降水預報",
-            "enable_regional_warning": "啟用市/區雙源氣象預警聚合"
+            "enable_weather_summary": "啟用天氣概況感測器",
+            "enable_current_humidity": "啟用即時濕度感測器",
+            "enable_current_temperature": "啟用即時溫度感測器",
+            "enable_regional_warning": "啟用市/區雙源氣象預警聚合",
+            "daily_poll_interval": "每日預報輪詢間隔（分鐘）",
+            "hourly_poll_interval": "每小時預報輪詢間隔（分鐘）",
+            "air_poll_interval": "空氣品質輪詢間隔（分鐘）",
+            "warning_poll_interval": "氣象預警輪詢間隔（分鐘）",
+            "indices_poll_interval": "生活指數輪詢間隔（分鐘）",
+            "minutely_poll_interval": "分鐘級降水輪詢間隔（分鐘）"
           }
         }
       },
