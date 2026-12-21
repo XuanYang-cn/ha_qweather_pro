@@ -10,10 +10,10 @@ unique-ID rules so an installed entry does not need to be recreated.
 - Upstream remote: `git@github.com:hzonz/ha_qweather_pro.git`
 - Upstream tag: `v1.1.6`
 - Upstream commit: `9232254cf7dd56c72aefb23b425a4dd29bab1f4e`
-- Maintenance branch: `maint/v1.1.6-yx`
+- Maintenance branch: `maint/v1.1.6`
 - Fork remote: `git@github.com:XuanYang-cn/ha_qweather_pro.git`
 
-Fork versions use `1.1.6-yx.N` and tags use `v1.1.6-yx.N`. Each behavioral
+Fork versions use four-part releases `1.1.6.N` and tags use `v1.1.6.N`. Each behavioral
 change stays in a focused, tested commit that can be reviewed or cherry-picked
 onto a later upstream baseline. The maintenance branch is the development line;
 only tagged GitHub releases are installation candidates for HACS.
@@ -38,7 +38,7 @@ or custom more-info UI.
 ```bash
 git fetch upstream --tags
 git switch --detach <reviewed-upstream-tag>
-git switch -c maint/<X.Y.Z>-yx
+git switch -c maint/v<X.Y.Z>
 ```
 
 For each new upstream tag, compare every local maintenance commit with that tag
@@ -47,7 +47,7 @@ release. Cherry-pick those focused commits onto the new maintenance branch,
 then run `uv sync --group test`, `uv run pytest`, and the compile/lint checks
 from `.github/workflows/tests.yml`.
 
-Before a fork release, increment the manifest to `X.Y.Z-yx.N`, run the full
+Before a fork release, increment the manifest to `X.Y.Z.N`, run the full
 offline suite, push the maintenance branch, create and push the matching
 annotated tag, and publish a GitHub release from that exact tag. The release
 notes must name the fork URL, upstream baseline, maintenance branch, and each
