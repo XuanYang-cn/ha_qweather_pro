@@ -348,7 +348,7 @@ class QWeatherUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         translation_key="auth_failed",
                         translation_placeholders={
                             "code": str(res.get("code")),
-                            "detail": str(res.get("error_detail", "unauthorized")),
+                            "detail": QWeatherAPI.safe_error_detail(res),
                         },
                     ) from None
                 if isinstance(res, dict) and (res.get("code") == "200" or "metadata" in res):

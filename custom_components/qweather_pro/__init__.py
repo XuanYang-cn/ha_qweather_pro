@@ -24,7 +24,7 @@ from homeassistant.helpers.storage import Store
 
 from .api import QWeatherAPI
 from .const import (
-    DOMAIN, PLATFORMS, LOGGER, CONF_USE_TOKEN, CONF_CUSTOM_UI,
+    DOMAIN, DEFAULT_NAME, PLATFORMS, LOGGER, CONF_USE_TOKEN, CONF_CUSTOM_UI,
     CONF_CUSTOM_MORE_INFO, CONF_API_KEY, CONF_PROJECT_ID,
     CONF_KEY_ID, CONF_PRIVATE_KEY, CONF_ISS,
     SUBENTRY_TYPE_LOCATION,
@@ -115,6 +115,14 @@ async def async_migrate_entry(hass: HomeAssistant, entry: QWeatherConfigEntry) -
 
 async def async_setup_entry(hass: HomeAssistant, entry: QWeatherConfigEntry) -> bool:
     """设置配置条目（账号级：一次建 API 客户端，逐位置建协调器）."""
+    # 迁移历史自动生成的私有 API Host 标题，避免 HA Core 日志泄露私有域名；保留用户自定义标题
+    raw_host = entry.data.get("host")
+    if isinstance(raw_host, str) and raw_host.strip():
+        host_stripped = raw_host.strip()
+        host_normalized = QWeatherAPI._normalize_host(host_stripped)
+        if entry.title and entry.title.strip() in {host_stripped, host_normalized}:
+            hass.config_entries.async_update_entry(entry, title=DEFAULT_NAME)
+
     integration = await async_get_integration(hass, DOMAIN)
     version = str(integration.version) if integration.version else "1.0.0"
 

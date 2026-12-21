@@ -20,6 +20,7 @@ from homeassistant.helpers import selector
 from .api import QWeatherAPI
 from .const import (
     DOMAIN,
+    DEFAULT_NAME,
     CONF_USE_TOKEN,
     CONF_LOCATION_ID,
     CONF_HOURLYSTEPS,
@@ -116,11 +117,6 @@ async def _async_search_city(
         qweather_lang = LANGUAGE_MAP.get(ha_lang, "en")
         res = await api.city_lookup(query, lang=qweather_lang)
         api_code = res.get("code")
-        if api_code != "200":
-            LOGGER.error(
-                "QWeather 城市校验未通过: code=%s | detail=%s",
-                api_code, res.get("error_detail"),
-            )
         if api_code == "200" and res.get("location"):
             return res["location"], {}
         if api_code == "400":
@@ -144,11 +140,16 @@ async def _async_search_city(
             errors["base"] = "server_error"
         else:
             errors["base"] = "cannot_connect"
+        if api_code != "200":
+            LOGGER.error(
+                "QWeather 城市校验未通过: code=%s | error=%s",
+                api_code, errors["base"],
+            )
     except ConfigEntryAuthFailed:
         # api 层本地判定认证失败（私钥缺失/损坏无法生成 JWT）→ 归为鉴权错误
         errors["base"] = "invalid_auth"
     except Exception as err:
-        LOGGER.error("无法连接至 API Host: %s", err)
+        LOGGER.error("无法连接至 API Host: %s", type(err).__name__)
         errors["base"] = "cannot_connect"
     return [], errors
 
@@ -386,7 +387,7 @@ class QWeatherConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
         }
         return self.async_create_entry(
-            title=self._temp_data[CONF_HOST].strip(),
+            title=DEFAULT_NAME,
             data={k: v for k, v in self._temp_data.items() if k != CONF_LOCATION_ID},
             subentries=[{
                 "subentry_type": SUBENTRY_TYPE_LOCATION,

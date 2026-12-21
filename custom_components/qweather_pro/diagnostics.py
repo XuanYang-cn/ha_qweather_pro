@@ -8,14 +8,26 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from . import QWeatherRuntimeData
-from .const import CONF_API_KEY, CONF_PRIVATE_KEY, CONF_PROJECT_ID, CONF_KEY_ID
+from .const import (
+    CONF_API_KEY,
+    CONF_ISS,
+    CONF_KEY_ID,
+    CONF_LOCATION_ID,
+    CONF_PRIVATE_KEY,
+    CONF_PROJECT_ID,
+)
 
-# 敏感字段：凭据与账户信息一律脱敏
+# 敏感字段：凭据、私有 API Host、开发者 ID 与精确位置一律脱敏
 TO_REDACT = {
     CONF_API_KEY,
     CONF_PRIVATE_KEY,
     CONF_PROJECT_ID,
     CONF_KEY_ID,
+    CONF_ISS,
+    CONF_LOCATION_ID,
+    "host",
+    "title",
+    "unique_id",
 }
 
 async def async_get_config_entry_diagnostics(

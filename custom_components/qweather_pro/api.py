@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any
 
@@ -12,6 +13,18 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from .const import DOMAIN, LOGGER
+
+_COORD_PAIR_RE = re.compile(
+    r"(?<!\d)-?\d{1,3}\.\d{2,}\s*[,/]\s*-?\d{1,3}\.\d{2,}(?!\d)"
+)
+_COORD_KV_RE = re.compile(
+    r"\b(?:lat|latitude|lon|lng|longitude)\s*[=:]\s*-?\d{1,3}(?:\.\d+)?",
+    re.IGNORECASE,
+)
+_QWEATHER_HOST_RE = re.compile(
+    r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.qweatherapi\.com",
+    re.IGNORECASE,
+)
 
 class QWeatherAPI:
     """和风天气 API 高级封装客户端."""
@@ -77,8 +90,80 @@ class QWeatherAPI:
                 headers=headers
             )
         except Exception as err:
-            LOGGER.error("QWeather JWT 签名生成失败: %s", err)
+            LOGGER.error("QWeather JWT 签名生成失败: %s", type(err).__name__)
             return None
+
+    def _redact_sensitive(self, text: str, extra_values: tuple[str, ...] = ()) -> str:
+        """脱敏私有 Host、经纬度与认证凭据，避免日志或异常泄露敏感信息."""
+        redacted = text
+        secret_replacements = (
+            (self.host, "<redacted-host>"),
+            (self.api_key, "<redacted-secret>"),
+            (self.key_id, "<redacted-secret>"),
+            (self.project_id, "<redacted-secret>"),
+            (self.iss, "<redacted-secret>"),
+            (self.private_key, "<redacted-secret>"),
+        )
+        for secret, token in secret_replacements:
+            if secret and secret.strip():
+                redacted = redacted.replace(secret.strip(), token)
+        for extra in extra_values:
+            if extra and extra.strip():
+                redacted = redacted.replace(extra.strip(), "<redacted-coord>")
+        redacted = _QWEATHER_HOST_RE.sub("<redacted-host>", redacted)
+        redacted = _COORD_PAIR_RE.sub("<redacted-coords>", redacted)
+        redacted = _COORD_KV_RE.sub("<redacted-coord>", redacted)
+        return redacted
+
+    @staticmethod
+    def classify_error_detail(
+        http_status: int | None, title: Any = "", detail: Any = ""
+    ) -> str:
+        """将服务端错误归类为安全白名单标签，不透传原始 detail（防回显 Host/坐标/凭据）."""
+        combined = f"{title or ''} {detail or ''}".lower()
+        if http_status == 401:
+            return "Unauthorized"
+        if http_status == 403:
+            if "host" in combined:
+                return "Invalid Host"
+            if "overdue" in combined:
+                return "Account Overdue"
+            if "credit" in combined or "quota" in combined:
+                return "Insufficient Credit"
+            return "Forbidden"
+        if http_status == 400:
+            if "location" in combined:
+                return "Invalid Location"
+            return "Invalid Parameter"
+        if http_status == 404:
+            return "Not Found"
+        if http_status == 429:
+            return "Too Many Requests"
+        if http_status is not None and http_status >= 500:
+            return "Server Error"
+        if "host" in combined:
+            return "Invalid Host"
+        if "overdue" in combined:
+            return "Account Overdue"
+        if "credit" in combined or "quota" in combined:
+            return "Insufficient Credit"
+        if "location" in combined:
+            return "Invalid Location"
+        if any(k in combined for k in ("unauthorized", "invalid token", "invalid key", "jwt")):
+            return "Unauthorized"
+        if "forbidden" in combined:
+            return "Forbidden"
+        return "Unknown Error"
+
+    @classmethod
+    def safe_error_detail(cls, res: dict[str, Any]) -> str:
+        """从 API 返回字典提取安全归类后的错误标签，用于 ConfigEntryAuthFailed 占位符."""
+        raw_status = res.get("http_status") or res.get("code")
+        try:
+            http_status = int(raw_status) if raw_status is not None else None
+        except (TypeError, ValueError):
+            http_status = None
+        return cls.classify_error_detail(http_status, res.get("error_detail", ""), "")
 
     @retry(
         wait=wait_exponential(multiplier=2, min=2, max=10),
@@ -91,6 +176,12 @@ class QWeatherAPI:
         params = {k: v for k, v in params.items() if v is not None}
         # 路径适配：V1 版本特殊处理，其他版本直接使用 version_path
         real_version = "geo/v2" if version_path == "v2" else version_path
+        endpoint_template = f"{real_version}/{endpoint}"
+        extra_values = tuple(
+            str(params[k])
+            for k in ("lat", "lon", "location")
+            if k in params and params[k] is not None
+        )
         # 如果 endpoint 包含占位符 {lat}/{lon}，则进行替换
         if "{lat}" in endpoint and "lat" in params and "lon" in params:
             url_endpoint = endpoint.format(lat=params.pop("lat"), lon=params.pop("lon"))
@@ -127,27 +218,42 @@ class QWeatherAPI:
 
                 # 如果不是 200，则在返回字典中强制注入 http_status
                 if resp.status != 200:
-                    # 打印和风返回的真实错误体（code/title/detail），用于定位 401 等鉴权失败的根因
+                    # 仅记录端点路径模板与安全归类后的错误码，不输出含私有 Host、经纬度或凭据的原始 URL/detail
                     err_obj = data.get("error", {}) if isinstance(data, dict) else {}
                     qw_code = data.get("code") if isinstance(data, dict) else None
-                    title = err_obj.get("title", "Unknown Error") if isinstance(err_obj, dict) else "Unknown Error"
+                    title = err_obj.get("title", "") if isinstance(err_obj, dict) else ""
                     detail = err_obj.get("detail", "") if isinstance(err_obj, dict) else ""
+                    safe_error = self.classify_error_detail(resp.status, title, detail)
+                    safe_code = (
+                        self._redact_sensitive(str(qw_code), extra_values)
+                        if qw_code is not None
+                        else None
+                    )
                     LOGGER.error(
-                        "QWeather API Error: %s (URL: %s) | qweather_code=%s | title=%s | detail=%s",
-                        resp.status, url, qw_code, title, detail,
+                        "QWeather API Error: %s (endpoint: %s) | qweather_code=%s | error=%s",
+                        resp.status,
+                        endpoint_template,
+                        safe_code,
+                        safe_error,
                     )
                     return {
                         "code": str(resp.status),
                         "http_status": resp.status,
-                        "error_detail": f"{title} {detail}".strip() or "Unknown Error",
+                        "error_detail": safe_error,
                     }
                 
                 return data 
         except asyncio.TimeoutError:
-            LOGGER.debug("QWeather API 请求超时: %s", endpoint)
+            LOGGER.debug("QWeather API 请求超时: %s", endpoint_template)
+            raise
+        except ConfigEntryAuthFailed:
             raise
         except Exception as err:
-            LOGGER.error("QWeather API 连接失败: %s", err)
+            LOGGER.error(
+                "QWeather API 连接失败 (%s): %s",
+                endpoint_template,
+                type(err).__name__,
+            )
             raise
         
     # --- 城市搜索 (全球) ---

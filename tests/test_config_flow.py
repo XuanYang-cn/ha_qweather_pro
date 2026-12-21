@@ -12,6 +12,7 @@ try:
     from custom_components.qweather_pro.config_flow import QWeatherAPI
     from custom_components.qweather_pro.const import (  # noqa: E402
         DOMAIN,
+        DEFAULT_NAME,
         CONF_USE_TOKEN,
         CONF_API_KEY,
         CONF_CUSTOM_MORE_INFO,
@@ -106,8 +107,8 @@ async def test_full_jwt_setup_creates_entry(hass, _patch_citylookup):
     assert len(result["subentries"]) == 1
     assert result["subentries"][0]["data"][CONF_LOCATION_ID] == "120.0,30.0"
     assert result["subentries"][0]["title"] == "测试"
-# v1.3.0 R2：条目 title = host（账号名），options 全部下沉首个位置子条目
-    assert result["title"] == HOST_OK
+# 条目默认标题使用非敏感默认名（不暴露私有 API Host），options 全部下沉首个位置子条目
+    assert result["title"] == DEFAULT_NAME
     assert result["subentries"][0]["data"][CONF_UPDATE_INTERVAL] == 15
 
 async def test_api_key_setup_creates_entry(hass, _patch_citylookup):

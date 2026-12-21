@@ -62,5 +62,6 @@ async def test_redacts_sensitive_fields():
     assert result["entry"]["data"][CONF_API_KEY] == "**REDACTED**"
     assert result["entry"]["data"][CONF_PRIVATE_KEY] == "**REDACTED**"
     assert result["entry"]["data"][CONF_PROJECT_ID] == "**REDACTED**"
-# 非敏感字段保留
-    assert result["entry"]["data"]["location_id"] == "120,30"
+# 精确坐标属于敏感隐私字段，应一并脱敏；非敏感开关保留
+    assert result["entry"]["data"]["location_id"] == "**REDACTED**"
+    assert result["entry"]["data"][CONF_USE_TOKEN] is True
